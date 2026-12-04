@@ -1,0 +1,9 @@
+batch_size: 512
+epochs: 60
+learning_rate: 0.001
+width: 128
+threads: 2
+euler_steps: 16
+max_proposals: 16
+max_trials: 5
+seeds: [17, 31, 75]
