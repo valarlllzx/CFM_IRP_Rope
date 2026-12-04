@@ -2,12 +2,13 @@ import numpy as np
 import torch
 
 from datasets.dataset import Normalizer
+from models.delta_dynamics import (ACTION_SCALE, OUTPUT_SCALE, DeltaDynamics, dynamics_cost,
+                                   proxy_cost, split_trajectory)
 from models.initial_cfm import InitialCFM
 from models.policy import Policy
-from models.refinement_cfm import FEATURES, RefinementCFM
 
 
-def test_initial_cfm_can_fit_a_small_sample_and_sample_conditionally():
+def test_initial_cfm_fits_a_small_sample_and_samples_conditionally():
     torch.set_num_threads(1)
     torch.manual_seed(11)
     generator = torch.Generator().manual_seed(619)
@@ -26,14 +27,79 @@ def test_initial_cfm_can_fit_a_small_sample_and_sample_conditionally():
     assert (generated - fixed).square().mean() < 0.05
 
 
-def test_refinement_full_feedback_shape_and_determinism():
-    model = RefinementCFM(width=32)
-    arrays = {"goal": np.zeros(3), "previous": np.zeros(12),
-              "trajectory": np.zeros((64, 3)), "error": np.zeros(3)}
-    rows = {key: torch.zeros((2, *value.shape)) for key, value in arrays.items()}
-    rows["action"] = torch.ones(2, 12)
-    policy = Policy(model, Normalizer.fit(rows), FEATURES["full"], "refine")
-    a = policy.propose(arrays, torch.Generator().manual_seed(4), 16, count=3)
-    b = policy.propose(arrays, torch.Generator().manual_seed(4), 16, count=3)
-    assert a.shape == (3, 12)
-    np.testing.assert_array_equal(a, b)
+def test_initial_cfm_is_goal_only_and_deterministic():
+    model = InitialCFM(width=32, action_dim=18)
+    data = {"goal": torch.zeros((2, 3)), "action": torch.zeros((2, 18))}
+    generator = torch.Generator().manual_seed(4)
+    a = model.sample(data, generator, 8)
+    b = model.sample(data, torch.Generator().manual_seed(4), 8)
+    assert a.shape == (2, 18)
+    np.testing.assert_array_equal(a.numpy(), b.numpy())
+
+
+def test_initial_cfm_obstacle_slot_is_optional():
+    model = InitialCFM(width=32, action_dim=12, obstacle_dim=6)
+    data = {"goal": torch.zeros((2, 3)), "obstacle": torch.zeros((2, 6)), "action": torch.zeros((2, 12))}
+    assert model.encode(data).shape == (2, 64)
+    assert model.sample(data, torch.Generator().manual_seed(3), 4).shape == (2, 12)
+    plain = InitialCFM(width=32, action_dim=12)
+    assert plain.encode({"goal": torch.zeros((2, 3))}).shape == (2, 32)
+
+
+def test_policy_wraps_initial_cfm_for_sampling():
+    rows = {"goal": torch.zeros((4, 3)), "action": torch.ones((4, 12))}
+    model = InitialCFM(width=24, action_dim=12)
+    policy = Policy(model.eval(), Normalizer.fit(rows), "initial")
+    out = policy.propose({"goal": np.zeros(3)}, torch.Generator().manual_seed(5), 4, count=3)
+    assert out.shape == (3, 12)
+    np.testing.assert_array_equal(out, policy.propose({"goal": np.zeros(3)},
+                                                      torch.Generator().manual_seed(5), 4, count=3))
+
+
+def test_delta_dynamics_shapes_and_physical_normalization():
+    model = DeltaDynamics(action_dim=18)
+    previous = torch.zeros((3, 18))
+    tip = torch.randn((3, 64, 3)) * 0.1 + 0.5
+    delta = torch.randn((3, 18)) * 0.1
+    prediction = model(previous, tip, delta)
+    assert prediction.shape == (3, 64, 3)
+    # The prediction is a trajectory *change*, so it must be small relative to
+    # the trajectory itself and never explode when the input is scaled down.
+    shape, anchor = split_trajectory(tip)
+    assert torch.isfinite(prediction).all()
+    assert torch.abs(prediction).mean() < 1.0
+    assert shape.shape == (3, 64, 3) and anchor.shape == (3, 3)
+    # A short rope only shrinks the trajectory: no per-frame statistics, so no
+    # sigma blow-up and no clip patch is needed.
+    short = tip * 0.5
+    assert torch.isfinite(model(previous, short, delta)).all()
+
+
+def test_delta_dynamics_cost_is_monotone_in_predicted_distance():
+    model = DeltaDynamics(action_dim=18)
+    tip = np.zeros((64, 3))
+    limits = np.ones(18) * 0.12
+    near = dynamics_cost(model, np.zeros(18), tip, np.zeros((1, 18)), limits, [0.0, 0.0, 0.0])
+    far = dynamics_cost(model, np.zeros(18), tip, np.zeros((1, 18)), limits, [5.0, 0.0, 0.0])
+    assert near.shape == (1,) and far.shape == (1,)
+    assert far[0] > near[0]
+
+
+def test_distance_scorer_accepts_single_goal_and_many_actions():
+    from models.delta_dynamics import DistanceScorer, distance_cost
+    model = DistanceScorer(action_dim=12, width=32)
+    costs = distance_cost(model, np.zeros((5, 12)), [0.1, 0.0, 0.5])
+    assert costs.shape == (5,)
+    assert np.all(costs >= 0) and np.all(costs <= 0.6)
+
+
+def test_trajectory_proxy_predicts_absolute_positions():
+    from models.delta_dynamics import ForwardProxy
+    model = ForwardProxy(action_dim=12, width=32)
+    with torch.no_grad():
+        model.mean_trajectory.add_(0.4)
+        out = model(torch.zeros((3, 12)))
+    assert out.shape == (3, 64, 3)
+    # The mean buffer is an absolute position, so the output must stay near it
+    # rather than being squashed by the delta-only OUTPUT_SCALE.
+    assert out.abs().mean() > 0.3

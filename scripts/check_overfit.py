@@ -1,4 +1,4 @@
-"""Fit six actual goal-action labels and replay generated training actions."""
+"""Fit a handful of real labels and replay generated training actions (Part 1 sanity check)."""
 
 import argparse
 import json
@@ -18,15 +18,16 @@ from scripts.solve import choose_action
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--dataset", type=Path, default=Path("data/initial/pilot.h5"))
-    parser.add_argument("--out", type=Path, default=Path("runs/pilot/overfit_real.json"))
+    parser.add_argument("--dataset", type=Path, default=Path("data/initial/labels.h5"))
+    parser.add_argument("--out", type=Path, default=Path("runs/global_cfm/overfit.json"))
+    parser.add_argument("--physics", default="A")
     args = parser.parse_args()
     torch.set_num_threads(1)
     torch.manual_seed(81)
     rng = np.random.default_rng(81)
     generator = torch.Generator().manual_seed(81)
     with h5py.File(args.dataset) as file:
-        training = file["train/A"]
+        training = file["train"][args.physics]
         goals, actions = training["goal"][:], training["action"][:]
     indices = []
     for i in rng.permutation(len(goals)):
@@ -39,18 +40,17 @@ def main():
     raw = {"goal": torch.from_numpy(goals[indices]), "action": torch.from_numpy(actions[indices])}
     normalizer = Normalizer.fit(raw)
     rows = normalizer.encode(raw)
-    model = InitialCFM()
+    model = InitialCFM(action_dim=actions.shape[1])
     optimizer = torch.optim.AdamW(model.parameters(), lr=0.002)
     repeated = {key: value.repeat(16, 1) for key, value in rows.items()}
-    fixed_seed = 866
-    loss_before = model.loss(repeated, torch.Generator().manual_seed(fixed_seed)).item()
+    loss_before = model.loss(repeated, torch.Generator().manual_seed(866)).item()
     for _ in range(1700):
         optimizer.zero_grad(set_to_none=True)
         model.loss(repeated, generator).backward()
         optimizer.step()
-    loss_after = model.loss(repeated, torch.Generator().manual_seed(fixed_seed)).item()
-    policy = Policy(model.eval(), normalizer, ("goal",), "initial")
-    env = RopeEnv()
+    loss_after = model.loss(repeated, torch.Generator().manual_seed(866)).item()
+    policy = Policy(model.eval(), normalizer, "initial")
+    env = RopeEnv(active_joints=5)
     errors = []
     for i in indices:
         goal = goals[i]
@@ -65,8 +65,7 @@ def main():
               "error_m": errors, "hit_3cm": sum(error is not None and error <= 0.03 for error in errors)}
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text(json.dumps(report, indent=2), encoding="utf-8")
-    print(f"Real-label overfit: loss {loss_before:.4f} -> {loss_after:.4f}, "
-          f"3 cm hits {report['hit_3cm']}/6", flush=True)
+    print(f"Overfit: loss {loss_before:.4f} -> {loss_after:.4f}, 3 cm hits {report['hit_3cm']}/6", flush=True)
 
 
 if __name__ == "__main__":

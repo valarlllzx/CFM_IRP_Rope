@@ -100,3 +100,33 @@ def goal_error(trajectory, goal):
     squared = np.einsum("ij,ij->i", difference, difference)
     nearest = squared.argmin()
     return float(np.sqrt(squared[nearest])), difference[nearest]
+
+
+def nearest_frame(trajectory, goal):
+    """Index and distance of the closest recorded tip position."""
+    difference = np.asarray(goal) - np.asarray(trajectory)
+    distance = np.linalg.norm(difference, axis=-1)
+    frame = int(distance.argmin())
+    return frame, float(distance[frame])
+
+
+def tip_speed(trajectory, frame, period):
+    """Finite-difference tip speed at a recorded frame (m/s)."""
+    tip = np.asarray(trajectory)
+    previous = max(frame - 1, 0)
+    return float(np.linalg.norm(tip[frame] - tip[previous]) / period)
+
+
+def measure(result, goal, threshold):
+    """Score one rollout: hit flag, closest distance, error vector and tip state.
+
+    Shared by both method lines so evaluation cannot drift between them.
+    """
+    tip = result["tip_trajectory"]
+    times = result["times"]
+    frame, distance = nearest_frame(tip, goal)
+    period = float(times[1] - times[0])
+    return {"success": distance <= threshold, "cost": distance, "distance_m": distance,
+            "error_vector": (np.asarray(goal) - tip[frame]).tolist(), "frame": frame,
+            "phase": float(times[frame] / times[-1]), "velocity": tip[frame] - tip[max(frame - 1, 0)],
+            "speed_m_s": tip_speed(tip, frame, period)}

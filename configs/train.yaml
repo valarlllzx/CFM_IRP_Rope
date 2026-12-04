@@ -1,9 +1,32 @@
-batch_size: 512
-epochs: 60
-learning_rate: 0.001
-width: 128
-threads: 2
-euler_steps: 16
-max_proposals: 16
-max_trials: 5
-seeds: [17, 31, 75]
+initial_cfm:
+  batch_size: 512
+  epochs: 60
+  learning_rate: 0.001
+  width: 128
+  threads: 2
+  euler_steps: 16
+  # Part 1 draws this many candidates and executes the proxy-best one.
+  max_proposals: 32
+  seeds: [17, 31, 75]
+
+irp:
+  # Part 2: 3-D delta dynamics + adaptive CEM. No CFM, no scalar critic.
+  width: 256
+  batch_size: 256
+  epochs: 30
+  learning_rate: 0.001
+  weight_decay: 1e-5
+  threads: 2
+  # Local delta bounds used by the solver and by the sampled training data.
+  local_angle_limit_rad: 0.12
+  local_duration_limit_s: 0.08
+  # Multi-scale perturbation radii, as fractions of the local limits.
+  radii: [1.0, 0.45, 0.2]
+  max_trials: 5
+  proposals: 16
+  cem_rounds: 2
+  cem_batch: 64
+  # Shrink the sampling radius once the best error drops below this (metres).
+  fine_threshold_m: 0.08
+  fine_scale: 0.3
+  seeds: [17, 31, 75]

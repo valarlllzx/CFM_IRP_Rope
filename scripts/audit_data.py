@@ -24,7 +24,7 @@ def main():
     parser.add_argument("--out", type=Path, default=Path("runs/data_audit.json"))
     args = parser.parse_args()
     settings = config("dataset")
-    audit = {"rollouts": {}, "initial": {}, "refinement": {}}
+    audit = {"rollouts": {}, "initial": {}}
     seen = set()
     for split in ("train", "val", "test"):
         audit["rollouts"][split] = {}
@@ -39,35 +39,19 @@ def main():
                     "valid": len(actions), "numerical_rejections": int(group.attrs["simulation_rejections"])}
     for split in ("train", "val"):
         audit["initial"][split] = {}
-        audit["refinement"][split] = {}
-        with (h5py.File(f"data/raw/{split}.h5") as raw,
-              h5py.File("data/initial/labels.h5") as initial,
-              h5py.File("data/refinement/labels.h5") as refinement):
+        with h5py.File(f"data/raw/{split}.h5") as raw, h5py.File("data/initial/labels.h5") as initial:
             for name, group in raw.items():
                 tip, actions = group["tip_trajectory"][:], group["action"][:]
                 basic = initial[split][name]
-                feedback = refinement[split][name]
-                for label, mode in ((basic, "initial"), (feedback, "refinement")):
-                    goals = label["goal"][:]
-                    assert region_mask(goals, split, settings).all()
-                    audit[mode][split][name] = len(goals)
-                    for left in range(0, len(goals), 5000):
-                        sl = slice(left, left + 5000)
-                        if mode == "initial":
-                            target = label["rollout_id"][sl]
-                        else:
-                            previous, target = label["pair_id"][sl].T
-                            assert np.all(target != previous)
-                            vector, old_distance = _errors(tip, previous, goals[sl])
-                            np.testing.assert_array_equal(actions[previous], label["previous"][sl])
-                            np.testing.assert_allclose(vector, label["error"][sl], atol=1e-7)
-                            assert np.all(old_distance > settings["threshold"])
-                        np.testing.assert_array_equal(actions[target], label["action"][sl])
-                        _, distance = _errors(tip, target, goals[sl])
-                        if mode == "initial":
-                            assert np.all(distance < settings["threshold"])
-                        else:
-                            assert np.all(distance + settings["improvement"] <= old_distance + 1e-6)
+                goals = basic["goal"][:]
+                assert region_mask(goals, split, settings).all()
+                audit["initial"][split][name] = len(goals)
+                for left in range(0, len(goals), 5000):
+                    sl = slice(left, left + 5000)
+                    target = basic["rollout_id"][sl]
+                    np.testing.assert_array_equal(actions[target], basic["action"][sl])
+                    _, distance = _errors(tip, target, goals[sl])
+                    assert np.all(distance < settings["threshold"])
     with h5py.File("data/raw/test.h5") as raw, np.load("data/workspace.npz") as workspace:
         goals = workspace["goals"]
         assert region_mask(goals, "test", settings).all()

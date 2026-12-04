@@ -31,7 +31,7 @@ def _values(values):
     return " ".join(str(value) for value in values)
 
 
-def build_model(settings, scales, visual=False, active_joints=3):
+def build_model(settings, scales, visual=False, active_joints=3, obstacles=()):
     root = ET.parse(ROOT / "assets/scene.xml").getroot()
     arm = ET.parse(ROOT / "assets/ur5e/ur5e.xml").getroot()
     arm.find("compiler").set("meshdir", (ROOT / "assets/ur5e/assets").as_posix())
@@ -45,6 +45,11 @@ def build_model(settings, scales, visual=False, active_joints=3):
         ET.SubElement(root.find("worldbody"), "geom", name="pedestal", type="cylinder",
                       size=f"0.105 {height}", pos=f"0 0 {height}",
                       rgba="0.29 0.33 0.38 1", contype="0", conaffinity="0")
+    # Part 1 reserves obstacle slots. Each entry is (radius, position) in metres.
+    for index, (radius, position) in enumerate(obstacles):
+        ET.SubElement(root.find("worldbody"), "geom", name=f"obstacle_{index}", type="sphere",
+                      size=f"{radius}", pos=_values(position), rgba="0.85 0.45 0.20 1",
+                      contype="1", conaffinity="1")
     root.find("option").attrib.update(timestep=str(settings["dt"]), gravity=f'0 0 -{settings["gravity"]}')
     for body in base.iter("body"):
         body.set("gravcomp", "1")
@@ -96,11 +101,13 @@ def build_model(settings, scales, visual=False, active_joints=3):
 
 
 class RopeEnv:
-    def __init__(self, scales=RopeScales(), visual=False, *, settings_overrides=None, active_joints=3):
+    def __init__(self, scales=RopeScales(), visual=False, *, settings_overrides=None, active_joints=3,
+                 obstacles=()):
         self.settings = config("env") | (settings_overrides or {})
         self.scales = scales
+        self.obstacles = tuple(obstacles)
         self.space = ActionSpace(active_joints)
-        self.model = build_model(self.settings, scales, visual, active_joints)
+        self.model = build_model(self.settings, scales, visual, active_joints, obstacles)
         self.data = mj.MjData(self.model)
         self.robot = RobotController(self.model, self.settings["home"], active_joints)
         self.dt = self.settings["dt"]
@@ -153,7 +160,8 @@ class RopeEnv:
                 "tcp": self.data.site_xpos[self.tcp_id].copy(),
                 "joints": self.data.qpos[self.robot.qpos].copy()}
 
-    def execute(self, action, on_frame=None, *, record_full=True, record_tcp=False, record_pose=False):
+    def execute(self, action, on_frame=None, *, record_full=True, record_tcp=False, record_pose=False,
+                record_collision=True):
         result = {"action": np.asarray(action), "valid": False,
                   "physical_params": asdict(self.scales), "collision": [False, False, False],
                   "tracking_error": None}
@@ -194,7 +202,7 @@ class RopeEnv:
             mj.mj_step(self.model, self.data, nstep=self.substeps)
             if self._abnormal() or not np.isfinite(self.data.qpos).all():
                 return dict(result, reason="MuJoCo numerical warning", executed=True)
-            if self.data.ncon:
+            if self.data.ncon and record_collision:
                 pairs = self.data.contact.geom
                 first, second = self.cable_geom[pairs].T
                 mixed = first ^ second

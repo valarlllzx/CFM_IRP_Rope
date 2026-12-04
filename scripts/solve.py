@@ -1,71 +1,132 @@
-from time import perf_counter
+"""Two decoupled solvers: single-shot global CFM (Part 1) and 3-D IRP (Part 2)."""
 
 import numpy as np
 import torch
 
-from envs.trajectory import goal_error
+from envs.trajectory import measure
+
+
+def plans(env, action):
+    try:
+        env.space.plan(action)
+    except ValueError:
+        return False
+    return True
+
+
+def feasible(env, actions):
+    actions = np.asarray(actions, dtype=float)
+    keep = [action for action in actions if plans(env, action)]
+    return np.asarray(keep, dtype=float).reshape(-1, actions.shape[-1])
 
 
 def choose_action(env, policy, observation, seed, steps, proposals):
-    start = perf_counter()
+    """First-valid selection, kept for random rollouts and as a Part 1 baseline."""
     if policy is None:
         actions = env.space.sample(np.random.default_rng(seed))[None]
     else:
-        generator = torch.Generator().manual_seed(seed)
-        actions = policy.propose(observation, generator, steps, 1 if policy.kind == "mlp" else proposals)
-    generation = perf_counter() - start
-    valid = []
-    for action in actions:
-        try:
-            env.space.plan(action)
-        except ValueError:
-            continue
-        valid.append(action)
-    return (valid[0] if valid else None), {
-        "proposals": len(actions), "valid_proposals": len(valid),
-        "generation_seconds": generation, "selection_seconds": perf_counter() - start,
-    }
+        actions = policy.propose(observation, torch.Generator().manual_seed(seed), steps, proposals)
+    valid = feasible(env, actions)
+    return (valid[0] if len(valid) else None), {
+        "proposals": len(actions), "valid_proposals": len(valid), "selection": "first_valid"}
 
 
-def solve(env, goal, initial, refine=None, *, trials, seed, steps, proposals, threshold,
-          shuffle=None, cache=None):
+def solve_global_cfm(env, goal, policy, *, seed, steps, proposals, threshold, proxy=None, reset_tip=None):
+    """Part 1: exactly one action, no history, no iteration.
+
+    With a forward proxy every compliant candidate is scored by predicted tip
+    distance and only the best is executed, so the sampling budget is used
+    without breaking the single-shot contract.
+    """
+    actions = policy.propose({"goal": goal}, torch.Generator().manual_seed(seed), steps, proposals)
+    valid = feasible(env, actions)
+    selection = "proxy" if proxy is not None else "first_valid"
+    if not len(valid):
+        return [{"proposals": len(actions), "valid_proposals": 0, "executed": False,
+                 "error": None, "action": None, "selection": selection}]
+    predicted = None
+    if proxy is None:
+        action = valid[0]
+    else:
+        costs = proxy.cost(valid, goal, anchor_tip=np.asarray(reset_tip)[None])
+        index = int(costs.argmin())
+        action, predicted = valid[index], float(costs[index])
+    env.reset(goal)
+    result = env.execute(action, record_full=False)
+    stats = {"proposals": len(actions), "valid_proposals": len(valid), "selection": selection,
+             "predicted_cost_m": predicted}
+    if not result["valid"]:
+        return [dict(stats, executed=result["executed"], error=None, action=action,
+                     reason=result.get("reason"))]
+    score = measure(result, goal, threshold)
+    return [dict(stats, executed=True, action=action, error=score["distance_m"],
+                 success=score["success"], error_vector=score["error_vector"],
+                 trajectory=result["tip64"])]
+
+
+def solve_irp_3d(env, goal, dynamics, *, initial_action, trials, seed, threshold, config):
+    """Part 2: adaptive multi-scale sampling, delta-dynamics ranking, best-so-far.
+
+    ``initial_action`` is a plain action array, so Part 2 never depends on
+    Part 1: a library nearest neighbour, a random sample or a CFM checkpoint
+    are all equally valid starting points.
+    """
     history = []
-    previous = None
-    previous_trial = None
+    best = None
     for trial in range(trials):
-        policy = refine if previous is not None and refine is not None else initial
-        observation = {"goal": goal}
-        if previous is not None:
-            observation.update(previous=previous["action"],
-                               trajectory=previous["trajectory"] if shuffle is None else
-                               shuffle.get(previous_trial, previous["trajectory"]),
-                               error=previous["error_vector"])
-        action_seed = int(np.random.SeedSequence([seed, trial]).generate_state(1)[0])
-        action, stats = choose_action(env, policy, observation, action_seed, steps, proposals)
-        if action is None:
-            history.append(dict(stats, executed=False, error=None))
+        if trial == 0:
+            action = np.asarray(initial_action, dtype=float)
+        elif best is None:
+            history.append({"executed": False, "error": None, "action": None, "reason": "no measured anchor"})
             continue
-        key = action.tobytes()
-        if cache is not None and key in cache:
-            result = cache[key]
         else:
-            env.reset(goal)
-            result = env.execute(action, record_full=False)
-            keep = ("valid", "executed", "reason", "tip_trajectory", "tip64", "collision", "tracking_error")
-            result = {k: result[k] for k in keep if k in result}
-            if cache is not None:
-                cache[key] = result
-        if not result["valid"]:
-            history.append(dict(stats, executed=result["executed"], error=None,
-                                action=action, reason=result.get("reason")))
+            action = _irp_move(env, dynamics, best, goal, seed, trial, config)
+        if action is None:
+            history.append({"executed": False, "error": None, "action": None})
             continue
-        error, vector = goal_error(result["tip_trajectory"], goal)
-        previous = dict(stats, executed=True, action=action, error=error,
-                        error_vector=vector, trajectory=result["tip64"],
-                        collision=np.asarray(result["collision"]).tolist(),
-                        tracking_error=result["tracking_error"])
-        previous_trial = trial
-        history.append(previous)
-        if error <= threshold:
+        env.reset(goal)
+        result = env.execute(action, record_full=False, record_tcp=True)
+        if not result["valid"]:
+            history.append({"executed": result["executed"], "error": None, "action": action})
+            continue
+        score = measure(result, goal, threshold)
+        row = {"executed": True, "action": action, "error": score["distance_m"],
+               "success": score["success"], "error_vector": score["error_vector"],
+               "trajectory": result["tip64"], "tip64": result["tip64"]}
+        history.append(row)
+        if score["success"]:
             break
+        # Best-so-far anchor: a worse trial never becomes the next anchor.
+        if best is None or row["error"] < best["error"]:
+            best = row
     return history
+
+
+def _irp_move(env, dynamics, best, goal, seed, trial, config):
+    limits = dynamics.limits
+    proposals = config.get("proposals", 16)
+    fine = best["error"] < config.get("fine_threshold_m", 0.08)
+    scale = config.get("fine_scale", 0.3) if fine else 1.0
+    rng = np.random.default_rng(int(np.random.SeedSequence([seed, trial, 7]).generate_state(1)[0]))
+    anchor = np.asarray(best["action"], dtype=float)
+    start = anchor + limits * scale * np.clip(rng.normal(0.0, 0.45, (proposals, len(limits))), -1, 1)
+
+    def rank(moves):
+        valid = feasible(env, moves)
+        if not len(valid):
+            return valid, np.empty(0)
+        return valid, -dynamics.cost(valid, goal, anchor, best["tip64"])
+
+    pool, scores = rank(start)
+    for _ in range(config.get("cem_rounds", 2)):
+        if not len(pool):
+            break
+        elite = (pool[np.argsort(scores)[-4:]] - anchor) / limits
+        sampled = np.clip(rng.normal(elite.mean(axis=0), np.maximum(elite.std(axis=0), 0.08),
+                                     (config.get("cem_batch", 64), len(limits))), -1, 1)
+        moves, extra = rank(anchor + sampled * limits)
+        pool, scores = np.concatenate((pool, moves)), np.concatenate((scores, extra))
+    if not len(pool):
+        return None
+    chosen = pool[int(scores.argmax())]
+    return None if np.any(np.abs(chosen - anchor) > limits + 1e-8) else chosen

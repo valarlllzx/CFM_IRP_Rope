@@ -1,4 +1,4 @@
-"""Replay a hand-specified swing or a saved learned policy as an animated GIF."""
+"""Render a hand-specified swing, a Part 1 single shot, or a Part 2 iteration."""
 
 import argparse
 from pathlib import Path
@@ -11,15 +11,16 @@ import torch
 from envs.config import config
 from envs.rope_env import RopeEnv, RopeScales
 from envs.trajectory import goal_error
-from models.policy import load_policy
-from scripts.solve import solve
+from models.policy import DynamicsScorer, load_policy
+from scripts.evaluate import _start, library_start, local_limits, physics_overrides
+from scripts.solve import solve_global_cfm, solve_irp_3d
 
 
 MANUAL_ACTION = np.array([-0.41, -1.42, 0.72, 0.59, -1.53, 0.55, 0.67, -1.19, 0.36,
                           0.50, 0.74, 0.49])
 
 
-def replay(env, goal, actions, out):
+def replay(env, goal, actions, out, label):
     frames = []
     options = mj.MjvOption()
     options.geomgroup[3] = 0
@@ -36,8 +37,8 @@ def replay(env, goal, actions, out):
                 renderer.update_scene(data, camera="overview", scene_option=options)
                 frame = Image.fromarray(renderer.render())
                 draw = ImageDraw.Draw(frame, "RGBA")
-                draw.rounded_rectangle((12, 12, 370, 42), radius=5, fill=(12, 20, 28, 205))
-                draw.text((21, 16), f"UR5e  |  Trial {trial}/{len(actions)}  |  {data.time:.2f} s",
+                draw.rounded_rectangle((12, 12, 400, 42), radius=5, fill=(12, 20, 28, 205))
+                draw.text((21, 16), f"{label}  |  Trial {trial}/{len(actions)}  |  {data.time:.2f} s",
                           font=font, fill="white")
                 frames.append(frame)
             result = env.execute(action, on_frame=render)
@@ -57,34 +58,48 @@ def replay(env, goal, actions, out):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--goal", nargs=3, type=float)
-    parser.add_argument("--physics", default="A", choices=config("dataset")["test_physics"])
-    parser.add_argument("--run", type=Path)
+    parser.add_argument("--physics", default="A", choices=["A", "tip_2g", "length_090"])
+    parser.add_argument("--part", choices=("1", "2"), default="2")
+    parser.add_argument("--run", type=Path, help="Part 1 checkpoint folder (contains checkpoint.pt)")
+    parser.add_argument("--dynamics", type=Path, default=Path("runs/irp_3d/checkpoint.pt"))
     parser.add_argument("--out", type=Path, default=Path("runs/demo.gif"))
     parser.add_argument("--seed", type=int, default=17)
     args = parser.parse_args()
+    _start()
     torch.set_num_threads(1)
     data, training = config("dataset"), config("train")
-    scale = RopeScales(*data["test_physics"][args.physics])
-    env = RopeEnv(scale)
+    scales = data["train_physics"].get(args.physics)
+    env = RopeEnv(RopeScales(*scales) if scales else RopeScales(), active_joints=3,
+                  settings_overrides=physics_overrides(args.physics))
     goal = args.goal
-    actions = [MANUAL_ACTION]
-    if args.run:
+    actions, label = [MANUAL_ACTION], "manual"
+    if args.part == "1":
+        if goal is None or args.run is None:
+            parser.error("--part 1 requires --goal and --run")
+        policy = load_policy(args.run / "checkpoint.pt")
+        history = solve_global_cfm(env, goal, policy, seed=args.seed,
+                                   steps=training["initial_cfm"]["euler_steps"],
+                                   proposals=training["initial_cfm"]["max_proposals"],
+                                   threshold=data["threshold"], reset_tip=env.get_observation()["tip"])
+        actions = [row["action"] for row in history if row.get("error") is not None]
+        label = "Part 1 global CFM"
+    elif args.part == "2":
         if goal is None:
-            parser.error("--run requires an explicit --goal")
-        initial = load_policy(args.run / "initial/checkpoint.pt")
-        refinement = load_policy(args.run / "refine/checkpoint.pt")
-        history = solve(env, np.asarray(goal), initial, refinement, trials=training["max_trials"],
-                        seed=args.seed, steps=training["euler_steps"], proposals=training["max_proposals"],
-                        threshold=data["threshold"])
-        actions = [trial["action"] for trial in history if trial["error"] is not None]
-        if not actions:
-            raise RuntimeError("no valid completed policy rollout to render")
-    elif goal is None:
+            parser.error("--part 2 requires --goal")
+        dynamics = DynamicsScorer.load(args.dynamics, local_limits(env.space.action_dim))
+        history = solve_irp_3d(env, goal, dynamics, initial_action=library_start(args.physics, np.asarray(goal)),
+                               trials=training["irp"]["max_trials"], seed=args.seed,
+                               threshold=data["threshold"], config=training["irp"])
+        actions = [row["action"] for row in history if row.get("error") is not None]
+        label = "Part 2 3-D IRP"
+    if not actions:
+        raise RuntimeError("no valid completed rollout to render")
+    if goal is None:
         result = env.execute(MANUAL_ACTION)
-        if not result["valid"]:
-            raise RuntimeError(result["reason"])
         goal = result["tip_trajectory"][round(0.65 * len(result["times"]))]
-    replay(RopeEnv(scale, visual=True), np.asarray(goal), actions, args.out)
+    replay(RopeEnv(RopeScales(*scales) if scales else RopeScales(), visual=True, active_joints=3,
+                   settings_overrides=physics_overrides(args.physics)),
+           np.asarray(goal), actions, args.out, label)
 
 
 if __name__ == "__main__":

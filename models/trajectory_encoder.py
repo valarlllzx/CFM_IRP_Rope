@@ -1,15 +1,16 @@
+"""1-D convolutional encoder over a fixed 64-frame tip trajectory."""
+
 from torch import nn
 
 from models.flow_matching import mlp
 
 
-class TrajectoryEncoder(nn.Sequential):
-    def __init__(self, channels=3):
-        super().__init__(nn.Flatten(start_dim=1), mlp(64 * channels, 128, 128, 64))
-
-
 class TemporalTrajectoryEncoder(nn.Module):
-    """Aggregate neighboring frames while retaining their position in the swing."""
+    """Aggregate neighboring frames while retaining their position in the swing.
+
+    The trajectory is always 64 frames, so the second convolution's output
+    length is fixed at 16 (64 -> 32 -> 16). Input shape is ``(N, 64, channels)``.
+    """
 
     def __init__(self, channels=3):
         super().__init__()
