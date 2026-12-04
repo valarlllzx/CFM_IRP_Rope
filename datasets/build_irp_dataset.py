@@ -25,7 +25,11 @@ from envs.trajectory import resample
 
 
 OUT = Path("data/irp/transitions.h5")
-PHYSICS = ("A", "T3", "tip_2g", "length_090")
+# Training configurations only. ``tip_2g`` and ``length_090`` are the held-out
+# unknown-dynamics test settings used by scripts/evaluate.py; including them
+# here would turn "unseen payload / unseen short rope" into in-distribution
+# evaluation. v4 used the same train/test partition.
+PHYSICS = ("A", "T3", "tip_1g", "tip_3g", "length_095", "length_105")
 
 
 def scales_for(name):

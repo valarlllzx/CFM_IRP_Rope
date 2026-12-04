@@ -66,6 +66,24 @@ tests/       核心不变量与两条方法线的集成测试
 runs/        global_cfm/ 与 irp_3d/
 ```
 
+## 数据划分与防泄露
+
+- 训练物理：A、T1–T8；测试物理：A–E。
+- `datasets/build_irp_dataset.py` 只用 **A、T3、tip_1g、tip_3g、length_095、length_105**，`tip_2g` 与 `length_090` 严格留给测试（未知配重 / 未知短绳）。
+- `scripts/evaluate.py::library_start` 只查 `data/raw/train.h5`。评估目标来自 `data/workspace.npz`，而该文件本身是从 `test.h5` 抽取的——若查询 `test.h5` 会让 Part 2 第 0 轮直接命中答案。
+- 空间留出按区域哈希：train < 65，val 65–79，test ≥ 80。实测 train.h5 在测试区目标上**没有任何动态帧覆盖**（0/100），空间划分有效。
+
+## Part 1 数据管线
+
+旧版只是对随机轨迹重标记，同一目标会混入擦边（2.5–3.0 cm）、贴界、高敏感度动作。新版 `datasets/build_initial_dataset.py` 改为 TRACE 风格：
+
+1. **热启动**：用 `RolloutIndex.neighbors` 取目标附近的既有轨迹作为 CEM 初始种群（热启动候选本身也参与评分）。
+2. **轨迹代价**：`J = d_min + λ_accel·加速度 + λ_clearance·余量不足`，偏好平滑且有裕度的甩动。
+3. **高余量 + 多样性**：只保留 `d_min ≤ 15 mm`（严于 3 cm 判据）且彼此动作间隔足够的标签，保留左甩/右甩两种模态。
+4. **回退**：若某目标挖不到高余量解，仍保留 3 cm 内的库动作，避免该目标无监督。
+
 ## 已知状态
 
-Part 2 的三维 Delta Dynamics 已按 v4 的发现修正归一化（改为固定物理尺度，不再逐帧 z-score，因此短绳不再需要 ±6 裁剪）。Part 1 的前向代理全局 RMSE 约 2 cm，但**逐目标候选排序相关性仍弱**，尚未把候选覆盖率兑现成 SR@1；这是当前的主要开放问题。
+- Part 2 的三维 Delta Dynamics 已修正归一化（固定物理尺度，不再逐帧 z-score，短绳不再需要 ±6 裁剪）。
+- Part 1 的轨迹代理（预测 64×3 轨迹）RMSE 约 21–28 cm，无法在 3 cm 阈值附近排序候选；已改为标量距离预测器（RMSE 13.9 cm，相关性 +0.778），单次评估 SR@1 从 7.5% 提升到 15.0%（40 个目标，标称 A）。
+- Part 2 的完整 SR@5 基准尚未运行，需要先完成 `build_irp_dataset` 全量采集。

@@ -15,19 +15,46 @@ from models.delta_dynamics import ACTION_SCALE, OUTPUT_SCALE, DeltaDynamics, spl
 
 
 FIELDS = ("anchor", "tip", "delta", "target")
+# ``world_labels_v3.h5`` predates this pipeline: it has no per-physics groups,
+# calls the anchor ``previous``, and stores ``target`` as the trajectory
+# *change* (already divided by the local limits) rather than the next absolute
+# position. Recognized explicitly instead of being silently misread.
+V3_FIELDS = ("previous", "tip", "delta", "target")
 
 
 def load(path):
+    """Read either the current layout or the legacy v3 world-labels layout."""
     with h5py.File(path) as file:
-        return {split: {key: np.concatenate([group[key][:] for group in file[split].values()], axis=0)
-                        for key in FIELDS} for split in ("train", "val")}
+        fold = file["train"]
+        groups = [group for group in fold.values() if isinstance(group, h5py.Group)]
+        legacy = "anchor" not in (groups[0] if groups else fold) and "previous" in (
+            groups[0] if groups else fold)
+        if not groups:
+            # Legacy layout stores datasets directly under train/ and val/.
+            groups = [fold]
+            legacy = True
+        names = V3_FIELDS if legacy else FIELDS
+        rows = {}
+        for split in ("train", "val"):
+            source = file[split]
+            members = [group for group in source.values() if isinstance(group, h5py.Group)] or [source]
+            rows[split] = {name: np.concatenate([member[field][:] for member in members], axis=0)
+                           for name, field in zip(("anchor", "tip", "delta", "target"), names)}
+    return rows, legacy
 
 
-def encode(rows, limits, length):
+def encode(rows, limits, length, legacy=False):
     anchor = torch.from_numpy(rows["anchor"].astype(np.float32))
     tip = torch.from_numpy(rows["tip"].astype(np.float32))
-    delta = torch.from_numpy((rows["delta"].astype(np.float32) / limits))
-    target = torch.from_numpy((rows["target"].astype(np.float32) - rows["tip"].astype(np.float32)) / OUTPUT_SCALE)
+    delta = torch.from_numpy(rows["delta"].astype(np.float32))
+    if not legacy:
+        # Current layout: ``target`` is the next absolute trajectory.
+        delta = delta / torch.from_numpy(np.asarray(limits, dtype=np.float32))
+        target = torch.from_numpy((rows["target"].astype(np.float32) - rows["tip"].astype(np.float32)) / OUTPUT_SCALE)
+    else:
+        # Legacy layout: ``delta`` and ``target`` are already normalized to the
+        # local limits, and ``target`` is already the change.
+        target = torch.from_numpy(rows["target"].astype(np.float32) / OUTPUT_SCALE)
     return {"previous": anchor / ACTION_SCALE, "tip": tip, "delta": delta, "target": target}
 
 
@@ -48,11 +75,12 @@ def main():
     rng = torch.Generator().manual_seed(args.seed + 1)
     irp = config("train")["irp"]
     length = config("env")["length"]
-    rows = load(args.dataset)
+    rows, legacy = load(args.dataset)
     action_dim = rows["train"]["anchor"].shape[1]
     limits = np.r_[[irp["local_angle_limit_rad"]] * (action_dim - 3),
                    [irp["local_duration_limit_s"]] * 3].astype(np.float32)
-    train, valid = encode(rows["train"], limits, length), encode(rows["val"], limits, length)
+    train = encode(rows["train"], limits, length, legacy)
+    valid = encode(rows["val"], limits, length, legacy)
     model = DeltaDynamics(action_dim, args.width, length)
     optimizer = torch.optim.AdamW(model.parameters(), lr=args.learning_rate, weight_decay=args.weight_decay)
     scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=args.epochs, eta_min=args.learning_rate / 15)

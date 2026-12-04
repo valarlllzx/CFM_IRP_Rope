@@ -67,7 +67,9 @@ The split exists because four diagnostic rounds (v1–v4) measured that Refineme
 
 ### `datasets/`
 
-`collect_rollouts` → `build_workspace` → `build_initial_dataset` (Part 1 labels) / `build_irp_dataset` (Part 2 multi-scale transitions). `build_workspace.RolloutIndex` and `region_mask` are the shared spatial-split primitives.
+`collect_rollouts` → `build_workspace` → `build_initial_dataset` / `build_irp_dataset`. `build_workspace.RolloutIndex` and `region_mask` are the shared spatial-split primitives.
+
+`build_initial_dataset` mines Part 1 labels with a TRACE-style warm-start CEM: warm-start candidates are seeded from `RolloutIndex.neighbors` and scored themselves, the objective adds smoothness and clearance penalties to `d_min`, and only labels with `d_min <= label_margin` (15 mm, tighter than the 3 cm hit threshold) survive — with a 3 cm fallback so no goal is left unsupervised. Config lives under `train.yaml:label_mining`.
 
 ## Invariants that bite
 
@@ -80,6 +82,7 @@ The split exists because four diagnostic rounds (v1–v4) measured that Refineme
 - **Checkpoints carry architecture metadata** (`kind, width, action_dim, obstacle_dim, normalizer`; Part 2 also `length`). Loading validates these.
 - **Part 1 stays open loop**: `solve_global_cfm` reads only `{"goal"}` and executes exactly one action. Any history field is a contract violation.
 - **Part 2 stays CFM-free**: candidates come from Gaussian perturbations of the anchor, ranked by `DeltaDynamics`. Never add a learned scalar critic here.
+- **Evaluation leakage is a live hazard.** Eval goals come from `data/workspace.npz`, which is itself extracted from `test.h5` (every goal has a test-library support trajectory within 3 cm). `library_start` therefore reads `data/raw/train.h5` only — never `test.h5`. Training physics for Part 2 exclude `tip_2g` and `length_090`, which are the held-out unknown-dynamics test settings.
 
 ## Data and artifacts (gitignored)
 

@@ -68,18 +68,32 @@ def local_limits(action_dim):
                  [irp["local_duration_limit_s"]] * 3].astype(float)
 
 
-def library_start(name, goal):
-    """Nearest raw-library action, a training-free Part 2 initial action.
+_LIBRARY = {}
 
-    Raw rollouts only exist for the training physics, so a loaded or short
-    rope reuses the nominal library and lets the iteration adapt.
+
+def library_start(name, goal):
+    """Nearest **training-library** action, a training-free Part 2 initial action.
+
+    This must never read ``data/raw/test.h5``: the evaluation goals in
+    ``data/workspace.npz`` were themselves selected from that file, so
+    querying it would hand Part 2 the answer on trial 0 (measured: 100/100
+    evaluation goals have a support trajectory within 3 cm in test.h5).
+    Training physics are used when available; a loaded/short rope falls back
+    to the nominal training library and lets the iteration adapt.
+
+    The ``RolloutIndex`` (and its KD-tree) is built once per physics setting
+    and cached for the worker's lifetime.
     """
-    with h5py.File("data/raw/test.h5") as file:
-        group = file[name] if name in file else file["A"]
-        index = RolloutIndex(group, _DATA, file.attrs["control_dt"])
-        actions = group["action"][:]
+    if name not in _LIBRARY:
+        with h5py.File("data/raw/train.h5") as file:
+            group = file[name] if name in file else file["A"]
+            _LIBRARY[name] = (RolloutIndex(group, _DATA, file.attrs["control_dt"]), group["action"][:])
+    index, actions = _LIBRARY[name]
     neighbours = index.neighbors(goal, _DATA["voxel"])
     return actions[neighbours[0]] if len(neighbours) else actions[0]
+
+
+_PROXY = {}
 
 
 class Proxy:
@@ -87,14 +101,17 @@ class Proxy:
 
     Loads the ``DistanceScorer`` trained by ``scripts.train_proxy``. It sees
     only (action, goal), so selecting with it keeps Part 1 single-shot.
+    Cached per checkpoint so a worker loads it once, not once per goal.
     """
 
     def __init__(self, path, action_dim):
         from models.delta_dynamics import DistanceScorer, distance_cost
-        checkpoint = torch.load(path, map_location="cpu", weights_only=True)
-        self.model = DistanceScorer(checkpoint["action_dim"], checkpoint["width"])
-        self.model.load_state_dict(checkpoint["weights"])
-        self.model.eval()
+        if path not in _PROXY:
+            checkpoint = torch.load(path, map_location="cpu", weights_only=True)
+            model = DistanceScorer(checkpoint["action_dim"], checkpoint["width"])
+            model.load_state_dict(checkpoint["weights"])
+            _PROXY[path] = model.eval()
+        self.model = _PROXY[path]
         self.action_dim = action_dim
         self._cost = distance_cost
 

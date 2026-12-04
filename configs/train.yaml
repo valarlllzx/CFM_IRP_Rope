@@ -9,6 +9,21 @@ initial_cfm:
   max_proposals: 32
   seeds: [17, 31, 75]
 
+# TRACE-style warm-start CEM used to mine Part 1 labels (datasets/build_initial_dataset.py).
+label_mining:
+  # Accept only labels with d_min <= margin, tighter than the 3 cm hit threshold.
+  label_margin: 0.015
+  starts_per_goal: 3
+  warm_radius: 0.10
+  warm_candidates: 6
+  cem_population: 16
+  cem_generations: 4
+  # Minimum normalized action separation between accepted labels (keeps both swing modes).
+  min_action_separation: 0.35
+  # If no high-margin solution is found, still keep library actions within the
+  # 3 cm hit threshold rather than leaving the goal with no supervision.
+  fallback_labels: true
+
 irp:
   # Part 2: 3-D delta dynamics + adaptive CEM. No CFM, no scalar critic.
   width: 256
