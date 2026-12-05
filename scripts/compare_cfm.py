@@ -43,7 +43,8 @@ def evaluate_goal(job):
 def main():
     cli = argparse.ArgumentParser()
     cli.add_argument("--models", type=Path, nargs="+", default=[DEFAULT_CFM])
-    cli.add_argument("--proxies", type=Path, nargs="+", default=[default_proxy(DEFAULT_CFM)])
+    cli.add_argument("--proxies", type=Path, nargs="*", default=[default_proxy(DEFAULT_CFM)],
+                     help="optional historical selectors; pass --proxies alone for generator metrics only")
     cli.add_argument("--physics", nargs="+", default=["A"])
     cli.add_argument("--workspace", type=Path, default=Path("data/workspace.npz"))
     cli.add_argument("--goals", type=int, default=32)

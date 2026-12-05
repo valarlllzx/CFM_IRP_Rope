@@ -30,6 +30,7 @@ import h5py
 import numpy as np
 
 from datasets.build_workspace import RolloutIndex, region_mask
+from datasets.trace_quality import execute_trace, quality
 from envs.config import config
 from envs.rope_env import RopeEnv, RopeScales
 from envs.trajectory import lift_action, measure
@@ -82,17 +83,19 @@ def mine(job):
         best, best_cost = None, np.inf
 
         def evaluate(action):
-            """Score one action; returns (cost, distance, tip64) or None if invalid."""
+            """Archive valid swings and admit quality-qualified actions to CEM."""
             if not _plans(env, action):
                 return None
-            env.reset(goal)
-            result = env.execute(action, record_full=False, record_collision=False)
+            result = execute_trace(env, action, goal)
             nonlocal executions
             executions += result["executed"]
             if not result["valid"]:
                 return None
-            cost, distance = trajectory_cost(result, goal, margin, settings)
-            return cost, distance, result["tip64"]
+            metrics, reason = quality(result, env.space, settings)
+            proxy_rows.append((goal, action, result["tip64"], metrics))
+            if reason:
+                return None
+            return trajectory_cost(result, goal, margin, settings)
 
         # The warm-start candidates themselves are already good solutions: score
         # them first, otherwise the optimiser can only ever improve on them.
@@ -101,11 +104,8 @@ def mine(job):
             score = evaluate(action)
             if score is None:
                 continue
-            cost, distance, tip = score
+            cost, distance = score
             warm_scored.append((cost, distance, action))
-            # Every valid rollout is also a (action, goal, tip) row for the
-            # Part 1 forward selector, so one mining pass feeds both models.
-            proxy_rows.append((goal, action, tip))
             if cost < best_cost:
                 best, best_cost = (distance, action, cost), cost
         for generation in range(settings["cem_generations"]):
@@ -116,9 +116,8 @@ def mine(job):
                 score = evaluate(action)
                 if score is None:
                     continue
-                cost, distance, tip = score
+                cost, distance = score
                 scored.append((cost, distance, action))
-                proxy_rows.append((goal, action, tip))
                 if cost < best_cost:
                     best, best_cost = (distance, action, cost), cost
             if not scored:
@@ -141,12 +140,14 @@ def mine(job):
             action = lift_action(action, active_joints, home)
             if not _plans(env, action):
                 continue
-            env.reset(goal)
-            result = env.execute(action, record_full=False, record_collision=False)
+            result = execute_trace(env, action, goal)
+            executions += result["executed"]
             if not result["valid"]:
                 continue
+            metrics, reason = quality(result, env.space, settings)
+            proxy_rows.append((goal, action, result["tip64"], metrics))
             _, distance = trajectory_cost(result, goal, margin, settings)
-            if distance <= settings["threshold"]:
+            if not reason and distance <= settings["threshold"]:
                 accepted.append(np.asarray(action, dtype=float))
     return name, goal, accepted, executions, proxy_rows
 
@@ -230,7 +231,7 @@ def build(out, splits, per_split, workers, active_joints, physics=None, proxy_ou
                         for name in names for i, goal in enumerate(goals)]
                 fold = target.create_group(split)
                 buckets = {name: ([], [], []) for name in names}
-                rows = {name: ([], [], []) for name in names}  # goal, action, tip
+                rows = {name: ([], [], [], []) for name in names}
                 with ProcessPoolExecutor(max_workers=workers) as pool:
                     for name, goal, accepted, executions, proxy_rows in pool.map(mine, jobs, chunksize=1):
                         for action in accepted:
@@ -238,10 +239,11 @@ def build(out, splits, per_split, workers, active_joints, physics=None, proxy_ou
                             buckets[name][1].append(action)
                             buckets[name][2].append(executions)
                         counts[split] += len(accepted)
-                        for row_goal, row_action, row_tip in proxy_rows:
+                        for row_goal, row_action, row_tip, metrics in proxy_rows:
                             rows[name][0].append(row_goal)
                             rows[name][1].append(row_action)
                             rows[name][2].append(row_tip)
+                            rows[name][3].append(metrics)
                 for name, (goals_out, actions_out, _) in buckets.items():
                     group = fold.create_group(name)
                     group.create_dataset("goal", data=np.asarray(goals_out, dtype=np.float32).reshape(-1, 3),
@@ -250,7 +252,7 @@ def build(out, splits, per_split, workers, active_joints, physics=None, proxy_ou
                         -1, 3 * (active_joints + 1)), compression="lzf")
                 if proxy_file is not None:
                     proxy_fold = proxy_file.create_group(split)
-                    for name, (goal_rows, action_rows, tip_rows) in rows.items():
+                    for name, (goal_rows, action_rows, tip_rows, metrics) in rows.items():
                         group = proxy_fold.create_group(name)
                         group.create_dataset("goal", data=np.asarray(goal_rows, dtype=np.float32).reshape(-1, 3),
                                              compression="lzf")
@@ -258,6 +260,11 @@ def build(out, splits, per_split, workers, active_joints, physics=None, proxy_ou
                             -1, 3 * (active_joints + 1)), compression="lzf")
                         group.create_dataset("tip64", data=np.asarray(tip_rows, dtype=np.float32).reshape(-1, 64, 3),
                                              compression="lzf")
+                        for key in ("curvature_m_inv", "joint_margin", "peak_speed_m_s", "collision"):
+                            values = [row[key] for row in metrics]
+                            array = (np.asarray(values, dtype=bool).reshape(-1, 3) if key == "collision"
+                                     else np.asarray(values, dtype=np.float32))
+                            group.create_dataset(key, data=array, compression="lzf")
                 print(f"mined {split}: {sum(len(v[1]) for v in buckets.values())} labels, "
                       f"{sum(len(v[0]) for v in rows.values())} selector rows", flush=True)
         temporary.replace(out)

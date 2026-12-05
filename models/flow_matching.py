@@ -73,8 +73,15 @@ class ConditionalFlow(nn.Module):
     def loss(self, batch, generator):
         target = batch["action"]
         noise = torch.randn(target.shape, device=target.device, generator=generator)
-        time = torch.rand((len(target), 1), device=target.device, generator=generator)
+        if self.time_logit_mean is None:
+            time = torch.rand((len(target), 1), device=target.device, generator=generator)
+        else:
+            logits = torch.randn((len(target), 1), device=target.device, generator=generator)
+            time = (logits + self.time_logit_mean).sigmoid()
         condition = self.encode(batch)
+        if self.training and self.condition_dropout:
+            keep = torch.rand((len(target), 1), device=target.device, generator=generator) >= self.condition_dropout
+            condition = condition * keep
         velocity = self.field(torch.lerp(noise, target, time), time, condition)
         if "loss_weight" in batch:
             error = mse_loss(velocity, target - noise, reduction="none").mean(dim=1)
@@ -84,10 +91,24 @@ class ConditionalFlow(nn.Module):
     @torch.inference_mode()
     def sample(self, batch, generator, steps):
         if steps < 1:
-            raise ValueError("Euler integration requires at least one step")
+            raise ValueError("integration requires at least one step")
         condition = self.encode(batch)
-        action = torch.randn((len(condition), self.field.action_dim), device=condition.device, generator=generator)
+        temperature = getattr(self, "temperature", 1.0)
+        action = torch.randn((len(condition), self.field.action_dim),
+                             device=condition.device, generator=generator) * temperature
+
+        def velocity(state, time):
+            conditioned = self.field(state, time, condition)
+            if self.guidance == 1:
+                return conditioned
+            unconditioned = self.field(state, time, torch.zeros_like(condition))
+            return unconditioned + self.guidance * (conditioned - unconditioned)
+
         for i in range(steps):
             time = torch.full_like(action[:, :1], i / steps)
-            action = action + self.field(action, time, condition) / steps
+            start = velocity(action, time)
+            if self.solver == "heun":
+                end = velocity(action + start / steps, time + 1 / steps)
+                start = 0.5 * (start + end)
+            action = action + start / steps
         return action

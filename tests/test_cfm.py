@@ -120,3 +120,49 @@ def test_length_proxy_preserves_nominal_and_uses_response():
     nominal = ForwardProxy.forward(model, actions)
     torch.testing.assert_close(model(actions, 0.6), nominal)
     torch.testing.assert_close(model(actions, 0.54), nominal - 0.06)
+
+
+def test_goal_scaling_and_heun_endpoint():
+    class TimeField(torch.nn.Module):
+        action_dim = 3
+
+        def forward(self, state, time, condition):
+            return time.expand_as(state)
+
+    rows = {"goal": torch.tensor([[0.6, 0., -0.3], [0., 0.3, 0.]]), "action": torch.zeros(2, 3)}
+    encoded = Normalizer.fit(rows, goal_scale=0.6).encode(rows)
+    torch.testing.assert_close(encoded["goal"], rows["goal"] / 0.6)
+    model = InitialCFM(width=16, action_dim=3, solver="heun")
+    assert len(model.field.residual) == 6
+    model.field = TimeField()
+    noise = torch.randn(2, 3, generator=torch.Generator().manual_seed(19))
+    actual = model.sample(encoded, torch.Generator().manual_seed(19), 2)
+    torch.testing.assert_close(actual, noise + 0.5)
+
+
+def test_legacy_checkpoint_uses_original_solver_and_geometry(tmp_path):
+    from models.policy import load_policy
+    model = InitialCFM(24, 12, blocks=3, goal_bands=0, solver="euler", time_logit_mean=None)
+    rows = {"goal": torch.randn(8, 3), "action": torch.randn(8, 12)}
+    normalizer = Normalizer.fit(rows)
+    path = tmp_path / "legacy.pt"
+    torch.save(dict(width=24, action_dim=12, weights=model.state_dict(), normalizer=normalizer.stats), path)
+    observation = {"goal": np.array([0., 0.3, 0.])}
+    old = Policy(model.eval(), normalizer).propose(observation, torch.Generator().manual_seed(1), 4, 3)
+    new = load_policy(path).propose(observation, torch.Generator().manual_seed(1), 4, 3)
+    np.testing.assert_array_equal(old, new)
+
+
+def test_initial_cfm_temperature_scales_initial_noise():
+    class ZeroField(torch.nn.Module):
+        action_dim = 4
+
+        def forward(self, state, time, condition):
+            return torch.zeros_like(state)
+
+    model = InitialCFM(width=16, action_dim=4, temperature=0.5)
+    model.field = ZeroField()
+    batch = {"goal": torch.zeros(3, 3)}
+    noise = torch.randn((3, 4), generator=torch.Generator().manual_seed(7))
+    sampled = model.sample(batch, torch.Generator().manual_seed(7), 4)
+    torch.testing.assert_close(sampled, noise * 0.5)

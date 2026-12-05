@@ -110,9 +110,26 @@ runs/        global_cfm/ 与 irp_3d/
 3. **高余量 + 多样性**：只保留 `d_min ≤ 15 mm`（严于 3 cm 判据）且彼此动作间隔足够的标签，保留左甩/右甩两种模态。
 4. **回退**：若某目标挖不到高余量解，仍保留 3 cm 内的库动作，避免该目标无监督。
 
+### TRACE 过滤后的事后重标与 6×512 CFM
+
+`datasets.build_dense_labels` 默认走 `datasets.build_trace_dense`：从 `selector_rows_large.h5` 的 A 组取**全部**唯一动作，先用样条检查关节位置余量，再以 5 关节、18 维动作完整回放。每个物理子步检查绳与地面、机械臂和绳自身的接触。在控制帧上检查主动关节最小位置余量 ≥ 2.5%、弯曲程度 ≤ 16 m⁻¹、峰值速度 ≥ 0.45 m/s。边界采用训练挖掘目标各轴 1% 至 99% 分位数，并把下界压到 z ≤ 0.03 m、上界压到 z ≤ 1.25 m。重标使用实际时间间隔，保留速度 ≥ 0.45 m/s、离开起点 ≥ 0.12 m 的帧，并沿用空间哈希分区。
+
+旧版只保留原挖掘目标 3 cm 内的动作（`source_hits`，约 3% 的候选），因此丢掉了大量与旧目标无关但本身干净的甩动；现在任何通过样条和回放检查的动作都会产生它途经每个体素的标签。回放候选数默认上限 25000（train）/ 5000（val），按覆盖新体素数量贪心选取，避免集中在旧目标附近。
+
+每个 2.5 cm 体素保留 2 个来自**不同轨迹**的动作（`--per-voxel`）。分配时先按该轨迹已占体素数分桶，再按曲率、加速度和关节余量排序，防止单条低曲率轨迹垄断所有它穿过的体素。验证候选与训练候选按动作去重。`dense_trace.h5` 的 `train/A`、`val/A` 保存 `goal, action, trajectory_id, frame, speed_m_s`。`trajectories/{split}/A` 保存源行、挖掘目标、质量指标、碰撞标记、`tip64` 和完整绳节点数组；`offsets` 定位每条轨迹的控制帧。筛选计数存于各分区的 `audit` 属性。旧 `dense.h5` 可用 `--legacy` 复现。
+
+目标按基座坐标除以 0.60 m，再拼接四频段空间 Fourier 特征。目标与时间嵌入调制全部六个 adaLN-Zero 块。训练时间取 `sigmoid(N(0.7, 1))`，默认条件丢弃率 0.10、EMA 衰减 0.99；推理使用 16 步 Heun、1.50 倍 CFG 和 0.70 初始噪声温度。旧 checkpoint 通过保存的标准化参数与旧 Euler 路径加载。
+
+```bash
+.venv/Scripts/python.exe -m datasets.build_dense_labels --workers 8
+.venv/Scripts/python.exe -m scripts.train_initial --out runs/global_cfm_trace --epochs 30 --warmup-epochs 2 --learning-rate 0.0004 --threads 6 --seed 17
+.venv/Scripts/python.exe -m scripts.compare_cfm --models runs/global_cfm_dense runs/global_cfm_trace --proxies --physics A --goals 100 --out runs/global_cfm_trace/comparison.json
+```
+
 ## 已知状态
 
 - Part 2 的三维 Delta Dynamics 已修正归一化（固定物理尺度，不再逐帧 z-score，短绳不再需要 ±6 裁剪）。
 - Part 1 默认加载 `runs/global_cfm_dense` 并用 MuJoCo 规划。历史轨迹选择器可通过 `--proxy runs/global_cfm_dense/proxy_traj_wide/checkpoint.pt` 复现。该选择器在 100 个测试目标、种子 17、每目标 32 个候选时，标称绳、2 g 配重及 54 cm 短绳的 SR@1 分别为 81%、71%、23%。
 - 长度条件实验使用仿真配置提供的精确绳长。生成器仍只看目标，选择器按提供的长度修正预测轨迹；54 cm 留作测试。三种条件的 SR@1 分别为 81%、71%、72%。指定 `--unknown-length` 时，选择器对 57、60、63 cm 等权评分，三种条件的结果为 76%、66%、27%。
+- TRACE 数据（`dense_trace.h5`，138,719 train 标签 / 11,762 条干净轨迹）配 6×512 CFM 后，Oracle@32 从 50 升到 87（`runs/global_cfm_trace_v2`），但仍低于 `runs/global_cfm_dense` 的 97；配同一轨迹选择器的 SR@1 为 87% / 74% / 17%（A / tip_2g / length_090），A 略高于 dense 的 81%，短绳明显更低。该线仍在调参，默认 checkpoint 未切换。
 - Part 2 的完整 SR@5 基准尚未运行，需要先完成 `build_irp_dataset` 全量采集。

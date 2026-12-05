@@ -1,4 +1,6 @@
-"""Part 1: zero-simulation dense relabelling from already-executed trajectories.
+"""Part 1 dense labels. The default uses collision-checked TRACE replay.
+
+The --legacy path below reproduces zero-simulation relabelling.
 
 ``datasets.build_initial_dataset`` mines labels but throws away almost all of
 the coverage it pays for: every executed rollout carries a 64-frame tip
@@ -102,18 +104,35 @@ def relabel(sources, out, splits, voxel, per_voxel, limit, seed):
 
 def main():
     parser = argparse.ArgumentParser()
+    parser.add_argument("--legacy", action="store_true", help="reproduce unfiltered tip64 relabelling")
+    parser.add_argument("--workers", type=int, default=6)
     parser.add_argument("--sources", type=Path, nargs="+",
                         default=[Path("data/initial/selector_rows_large.h5")])
-    parser.add_argument("--out", type=Path, default=Path("data/initial/dense.h5"))
+    parser.add_argument("--out", type=Path)
     parser.add_argument("--splits", nargs="+", choices=("train", "val"), default=["train", "val"])
-    parser.add_argument("--voxel", type=float, default=0.03,
+    parser.add_argument("--voxel", type=float,
                         help="goal spacing in metres; smaller = denser but more redundant")
-    parser.add_argument("--per-voxel", type=int, default=2,
+    parser.add_argument("--per-voxel", type=int,
                         help="representative trajectories kept per voxel")
     parser.add_argument("--limit", type=int, default=0, help="cap labels per split (0 = no cap)")
-    parser.add_argument("--seed", type=int, default=config("dataset")["seed"])
+    parser.add_argument("--seed", type=int, help="random seed for legacy relabelling")
+    parser.add_argument("--max-train", type=int, default=25000,
+                        help="TRACE mode: cap replayed unique train swings (0 = all)")
+    parser.add_argument("--max-val", type=int, default=5000,
+                        help="TRACE mode: cap replayed unique val swings (0 = all)")
     args = parser.parse_args()
-    relabel(args.sources, args.out, args.splits, args.voxel, args.per_voxel, args.limit, args.seed)
+    if args.legacy:
+        relabel(args.sources, args.out or Path("data/initial/dense.h5"), args.splits,
+                args.voxel if args.voxel is not None else 0.03, args.per_voxel or 2, args.limit,
+                config("dataset")["seed"] if args.seed is None else args.seed)
+    else:
+        from datasets.build_trace_dense import build
+        if args.seed is not None:
+            parser.error("TRACE replay and voxel ranking are deterministic; --seed applies to --legacy")
+        if len(args.sources) != 1 or args.splits != ["train", "val"] or args.limit:
+            parser.error("TRACE build takes one nominal source with train/val and no --limit")
+        build(args.sources[0], args.out or Path("data/initial/dense_trace.h5"), args.workers, args.voxel,
+              max_train=args.max_train, max_val=args.max_val, per_voxel=args.per_voxel or 2)
 
 
 if __name__ == "__main__":

@@ -50,6 +50,8 @@ class DynamicsScorer:
 
 def load_policy(path: Path):
     checkpoint = torch.load(path, map_location="cpu", weights_only=True)
-    model = InitialCFM(checkpoint["width"], checkpoint.get("action_dim", 12), checkpoint.get("obstacle_dim", 0))
+    options = checkpoint.get("flow", dict(blocks=3, goal_bands=0, solver="euler", time_logit_mean=None))
+    model = InitialCFM(checkpoint["width"], checkpoint.get("action_dim", 12),
+                       checkpoint.get("obstacle_dim", 0), **options)
     model.load_state_dict(checkpoint["weights"])
     return Policy(model.eval(), Normalizer(checkpoint["normalizer"]), "initial")

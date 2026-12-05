@@ -10,9 +10,15 @@ class Normalizer:
     stats: dict
 
     @classmethod
-    def fit(cls, rows):
-        return cls({key: (value.mean(0), value.std(0, unbiased=False).clamp_min(1e-5))
-                    for key, value in rows.items()})
+    def fit(cls, rows, goal_scale=None):
+        stats = {key: (value.mean(0), value.std(0, unbiased=False).clamp_min(1e-5))
+                 for key, value in rows.items()}
+        if goal_scale is not None:
+            if not np.isfinite(goal_scale) or goal_scale <= 0:
+                raise ValueError("goal scale must be positive and finite")
+            origin = torch.zeros_like(stats["goal"][0])
+            stats["goal"] = (origin, torch.full_like(origin, goal_scale))
+        return cls(stats)
 
     def encode(self, rows):
         return {key: (value - self.stats[key][0]) / self.stats[key][1]

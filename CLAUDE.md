@@ -29,7 +29,8 @@ The split exists because four diagnostic rounds (v1–v4) measured that Refineme
 .venv/Scripts/python.exe -m scripts.train_irp --seed 17 --out runs/irp_3d
 .venv/Scripts/python.exe -m scripts.evaluate --parts 2 --goals 100 --workers 6
 
-# Part 1 — train CFM + forward proxy, then evaluate single-shot
+# Part 1 — build TRACE labels, train CFM + selector, then evaluate single-shot
+.venv/Scripts/python.exe -m datasets.build_dense_labels --workers 8   # -> data/initial/dense_trace.h5
 .venv/Scripts/python.exe -m scripts.train_initial --seed 17 --out runs/global_cfm
 .venv/Scripts/python.exe -m scripts.train_proxy --model trajectory --width 512 \
     --far-pairs 134429 --out runs/global_cfm/proxy
@@ -77,7 +78,9 @@ The split exists because four diagnostic rounds (v1–v4) measured that Refineme
 
 `collect_rollouts` → `build_workspace` → `build_initial_dataset` / `build_irp_dataset`. `build_workspace.RolloutIndex` and `region_mask` are the shared spatial-split primitives.
 
-`build_initial_dataset` mines Part 1 labels with a TRACE-style warm-start CEM: warm-start candidates are seeded from `RolloutIndex.neighbors` and scored themselves, the objective adds smoothness and clearance penalties to `d_min`, and only labels with `d_min <= label_margin` (15 mm, tighter than the 3 cm hit threshold) survive — with a 3 cm fallback so no goal is left unsupervised. Config lives under `train.yaml:label_mining`.
+`build_initial_dataset` mines Part 1 labels with a TRACE-style warm-start CEM: warm-start candidates are seeded from `RolloutIndex.neighbors` and scored themselves, the objective adds smoothness and clearance penalties to `d_min`, and only labels with `d_min <= label_margin` (15 mm, tighter than the 3 cm hit threshold) survive — with a 3 cm fallback so no goal is left unsupervised. Every candidate now passes `trace_quality.quality` (collision at every physics substep, joint margin >= 2.5 %, curvature <= 16 m^-1); rejected swings are still archived with their metrics for the selector. Config lives under `train.yaml:label_mining`.
+
+`build_dense_labels` defaults to the TRACE path (`build_trace_dense`): dedupe every action in the source, screen spline margin, replay with substep collision checking, then keep `per_voxel` (default 2) distinct trajectories per 2.5 cm voxel, balanced by how many voxels each trajectory already owns. This is why it emits ~139k labels from ~12k clean swings instead of the legacy 167k from 76k unverified actions. `--legacy` reproduces the zero-simulation version.
 
 ## Invariants that bite
 
@@ -87,7 +90,9 @@ The split exists because four diagnostic rounds (v1–v4) measured that Refineme
 - **Spatial splits are hash-based** (`region_mask`: region hash % 100 → train < 65, val 65–79, test ≥ 80). Don't change splitting without re-running `scripts.audit_data`.
 - **Raw rollouts are variable length**: NaN-padded, with `frames` (int16) marking the valid prefix. Read a 1-D h5py dataset into a NumPy array before adding an axis — h5py rejects new axes in slices.
 - **Atomic writes**: writers stage to `*.partial.h5` / `*.tmp` then `Path.replace`. Treat anything matching `*.partial.*` as scratch.
-- **Checkpoints carry architecture metadata** (`kind, width, action_dim, obstacle_dim, normalizer`; Part 2 also `length`). Loading validates these.
+- **Checkpoints carry architecture metadata** (`kind, width, action_dim, obstacle_dim, normalizer`; Part 2 also `length`; Part 1 also `flow` = blocks/goal_bands/solver/time_logit_mean/condition_dropout/guidance/temperature). Loading validates these. A checkpoint without `flow` is a legacy Euler/no-Fourier model and `load_policy` falls back to those defaults, so old files still sample exactly as they did.
+- **TRACE labels must stay replay-verified.** `dense_trace.h5` labels come from swings re-executed with substep collision checking; a `tip64` row alone is not evidence the rope missed the arm (measured: 45% of candidates collide on replay). Do not regenerate these labels from stored trajectories without replaying.
+- **Voxel assignment is balanced, not best-of.** `build_trace_dense.write_split` sorts by how many voxels a trajectory already owns before quality, so one low-curvature swing cannot claim every cell it crosses. Removing that term collapses label diversity.
 - **Part 1 stays open loop**: `solve_global_cfm` reads only `{"goal"}` and executes exactly one action. Any history field is a contract violation. Planning rollouts run in a *separate* `RopeEnv` and are discarded; only the chosen action touches the execution environment.
 - **Part 1 planning must not use the execution env.** `solve_global_cfm` raises if `planner.env is env`. Sharing them would leave the execution env's MuJoCo state at the end of the last candidate swing.
 - **Part 2 stays CFM-free**: candidates come from Gaussian perturbations of the anchor, ranked by `DeltaDynamics`. Never add a learned scalar critic here.
@@ -98,4 +103,4 @@ The split exists because four diagnostic rounds (v1–v4) measured that Refineme
 
 ## Data and artifacts (gitignored)
 
-`data/raw/{train,val,test}.h5`, `data/initial/labels.h5`, `data/irp/transitions.h5`; checkpoints at `runs/global_cfm/` (Part 1 CFM + `proxy/`) and `runs/irp_3d/` (Part 2). Regenerating from scratch is CPU-hours of simulation — check what exists before re-running a collection step.
+`data/raw/{train,val,test}.h5`, `data/initial/{labels,dense,dense_trace}.h5`, `data/irp/transitions.h5`; checkpoints at `runs/global_cfm*/` (Part 1 CFM + `proxy*/`) and `runs/irp_3d/` (Part 2). Regenerating from scratch is CPU-hours of simulation — check what exists before re-running a collection step.

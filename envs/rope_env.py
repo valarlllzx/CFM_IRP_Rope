@@ -161,7 +161,7 @@ class RopeEnv:
                 "joints": self.data.qpos[self.robot.qpos].copy()}
 
     def execute(self, action, on_frame=None, *, record_full=True, record_tcp=False, record_pose=False,
-                record_collision=True, record_rope=False):
+                record_collision=True, record_rope=False, collision_substeps=False):
         result = {"action": np.asarray(action), "valid": False,
                   "physical_params": asdict(self.scales), "collision": [False, False, False],
                   "tracking_error": None}
@@ -197,17 +197,28 @@ class RopeEnv:
         if on_frame is not None:
             on_frame(self.data, 0)
         collision = np.zeros(3, dtype=bool)
-        for tick, desired in enumerate(commands[1:], start=1):
-            self.robot.command(self.data, desired)
-            mj.mj_step(self.model, self.data, nstep=self.substeps)
-            if self._abnormal() or not np.isfinite(self.data.qpos).all():
-                return dict(result, reason="MuJoCo numerical warning", executed=True)
-            if self.data.ncon and record_collision:
+        def contacts():
+            if self.data.ncon:
                 pairs = self.data.contact.geom
                 first, second = self.cable_geom[pairs].T
                 mixed = first ^ second
                 ground = np.any(pairs == self.ground_id, axis=1)
-                collision |= [np.any(mixed & ground), np.any(mixed & ~ground), np.any(first & second)]
+                collision[:] |= [np.any(mixed & ground), np.any(mixed & ~ground), np.any(first & second)]
+
+        if record_collision and collision_substeps:
+            contacts()
+        for tick, desired in enumerate(commands[1:], start=1):
+            self.robot.command(self.data, desired)
+            if record_collision and collision_substeps:
+                for _ in range(self.substeps):
+                    mj.mj_step(self.model, self.data)
+                    contacts()
+            else:
+                mj.mj_step(self.model, self.data, nstep=self.substeps)
+            if self._abnormal() or not np.isfinite(self.data.qpos).all():
+                return dict(result, reason="MuJoCo numerical warning", executed=True)
+            if record_collision and not collision_substeps:
+                contacts()
             mj.mj_kinematics(self.model, self.data)
             record(tick)
             if on_frame is not None:

@@ -1,6 +1,7 @@
 """Shared Part 1 training loop for the global Initial CFM."""
 
 import argparse
+from copy import deepcopy
 import json
 from pathlib import Path
 from time import perf_counter
@@ -16,11 +17,19 @@ from models.initial_cfm import InitialCFM
 def parser():
     defaults = config("train")["initial_cfm"]
     cli = argparse.ArgumentParser()
-    cli.add_argument("--dataset", type=Path, default=Path("data/initial/labels.h5"))
+    cli.add_argument("--dataset", type=Path, default=Path("data/initial/dense_trace.h5"))
     cli.add_argument("--out", type=Path, required=True)
     cli.add_argument("--epochs", type=int, default=defaults["epochs"])
     cli.add_argument("--batch-size", type=int, default=defaults["batch_size"])
     cli.add_argument("--width", type=int, default=defaults["width"])
+    cli.add_argument("--blocks", type=int, default=defaults["blocks"])
+    cli.add_argument("--goal-bands", type=int, default=defaults["goal_bands"])
+    cli.add_argument("--solver", choices=("heun", "euler"), default=defaults["solver"])
+    cli.add_argument("--time-logit-mean", type=float, default=defaults["time_logit_mean"])
+    cli.add_argument("--condition-dropout", type=float, default=defaults["condition_dropout"])
+    cli.add_argument("--guidance", type=float, default=defaults["guidance"])
+    cli.add_argument("--temperature", type=float, default=defaults.get("temperature", 1.0))
+    cli.add_argument("--ema-decay", type=float, default=defaults["ema_decay"])
     cli.add_argument("--threads", type=int, default=defaults["threads"])
     cli.add_argument("--learning-rate", type=float, default=defaults["learning_rate"])
     cli.add_argument("--seed", type=int, default=defaults["seeds"][0])
@@ -53,8 +62,15 @@ def train(args):
     action_dim = train_rows["action"].shape[1]
     if valid_rows["action"].shape[1] != action_dim:
         raise ValueError("training and validation action widths differ")
-    model = InitialCFM(args.width, action_dim, args.obstacle_dim)
-    normalizer = Normalizer.fit(train_rows)
+    if not 0 <= args.ema_decay < 1:
+        raise ValueError("EMA decay must be in [0, 1)")
+    flow = dict(blocks=args.blocks, goal_bands=args.goal_bands, solver=args.solver,
+                time_logit_mean=args.time_logit_mean, condition_dropout=args.condition_dropout,
+                guidance=args.guidance, temperature=args.temperature)
+    model = InitialCFM(args.width, action_dim, args.obstacle_dim, **flow)
+    averaged = deepcopy(model).eval().requires_grad_(False) if args.ema_decay else model
+    goal_scale = config("train")["initial_cfm"]["goal_scale_m"]
+    normalizer = Normalizer.fit(train_rows, goal_scale=goal_scale)
     training = normalizer.encode(train_rows)
     validation = normalizer.encode(valid_rows)
     optimizer = (torch.optim.AdamW if args.optimizer == "adamw" else torch.optim.Adam)(
@@ -79,12 +95,15 @@ def train(args):
                 optimizer.zero_grad(set_to_none=True)
                 loss.backward()
                 optimizer.step()
+                if args.ema_decay:
+                    with torch.no_grad():
+                        torch._foreach_lerp_(list(averaged.parameters()), list(model.parameters()), 1 - args.ema_decay)
                 total += loss.detach() * len(batch["action"])
             scheduler.step()
             model.eval()
             val_rng = torch.Generator().manual_seed(args.seed + 2)
             with torch.no_grad():
-                val_loss = sum(float(model.loss(batch, val_rng)) * len(batch["action"])
+                val_loss = sum(float(averaged.loss(batch, val_rng)) * len(batch["action"])
                                for batch in batches(validation, torch.arange(n_val), args.batch_size)) / n_val
             train_loss = float(total) / n_train
             history.append({"epoch": epoch, "train": train_loss, "validation": val_loss})
@@ -93,7 +112,8 @@ def train(args):
             if val_loss < best or epoch in args.save_epochs:
                 bundle = {"kind": "initial", "width": args.width, "action_dim": action_dim,
                           "obstacle_dim": args.obstacle_dim, "seed": args.seed, "epoch": epoch,
-                          "validation": val_loss, "weights": model.state_dict(), "normalizer": normalizer.stats}
+                          "validation": val_loss, "weights": averaged.state_dict(), "normalizer": normalizer.stats,
+                          "flow": flow, "goal_scale_m": goal_scale, "ema_decay": args.ema_decay}
                 if epoch in args.save_epochs:
                     torch.save(bundle, args.out / f"epoch{epoch:03}.pt")
                 if val_loss < best:

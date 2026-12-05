@@ -7,7 +7,16 @@ initial_cfm:
   batch_size: 512
   epochs: 60
   learning_rate: 0.001
-  width: 128
+  width: 512
+  blocks: 6
+  goal_bands: 4
+  goal_scale_m: 0.60
+  solver: heun
+  time_logit_mean: 0.7
+  condition_dropout: 0.10
+  guidance: 1.50
+  temperature: 0.70
+  ema_decay: 0.99
   threads: 2
   euler_steps: 16
   # Part 1 draws this many actions before planning one swing.

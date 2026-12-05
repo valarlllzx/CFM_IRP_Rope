@@ -5,6 +5,11 @@ region: 0.15
 min_support: 3
 min_tip_displacement: 0.12
 min_tip_speed: 0.45
+trace:
+  min_joint_margin: 0.025
+  max_curvature_m_inv: 16.0
+  cell_size_m: 0.025
+  workspace_quantiles: [0.01, 0.99]
 relabels: 5
 max_initial_labels: 8
 improvement: 0.015
