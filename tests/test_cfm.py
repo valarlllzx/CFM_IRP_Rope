@@ -103,3 +103,20 @@ def test_trajectory_proxy_predicts_absolute_positions():
     # The mean buffer is an absolute position, so the output must stay near it
     # rather than being squashed by the delta-only OUTPUT_SCALE.
     assert out.abs().mean() > 0.3
+
+
+def test_listwise_loss_prefers_nearer_actions_in_each_goal():
+    from scripts.train_proxy import listwise_loss
+    distances = torch.tensor([0.01, 0.05, 0.05, 0.01])
+    goals = torch.tensor([0, 1, 0, 1])
+    assert listwise_loss(distances, distances, goals, 0.02) < listwise_loss(-distances, distances, goals, 0.02)
+
+
+def test_length_proxy_preserves_nominal_and_uses_response():
+    from models.delta_dynamics import ForwardProxy, LengthForwardProxy
+    model = LengthForwardProxy(18, 16, 0.6)
+    actions = torch.randn(3, 18)
+    model.slope[-1].fill_(1)
+    nominal = ForwardProxy.forward(model, actions)
+    torch.testing.assert_close(model(actions, 0.6), nominal)
+    torch.testing.assert_close(model(actions, 0.54), nominal - 0.06)

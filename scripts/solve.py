@@ -4,6 +4,7 @@ import numpy as np
 import torch
 
 from envs.trajectory import measure
+from scripts.trajectory_planner import TrajectoryPlanner
 
 
 def plans(env, action):
@@ -31,30 +32,37 @@ def choose_action(env, policy, observation, seed, steps, proposals):
         "proposals": len(actions), "valid_proposals": len(valid), "selection": "first_valid"}
 
 
-def solve_global_cfm(env, goal, policy, *, seed, steps, proposals, threshold, proxy=None, reset_tip=None):
-    """Part 1: exactly one action, no history, no iteration.
-
-    With a forward proxy every compliant candidate is scored by predicted tip
-    distance and only the best is executed, so the sampling budget is used
-    without breaking the single-shot contract.
-    """
+def solve_global_cfm(env, goal, policy, *, seed, steps, proposals, threshold, proxy=None, reset_tip=None,
+                     execute=True, planner=None, first_valid=False):
+    """Roll out feasible proposals in a planning model and execute at most one swing."""
+    if sum((proxy is not None, planner is not None, first_valid)) > 1:
+        raise ValueError("choose one Part 1 planning or baseline mode")
+    if planner is not None and planner.env is env:
+        raise ValueError("planning must use a separate environment")
     actions = policy.propose({"goal": goal}, torch.Generator().manual_seed(seed), steps, proposals)
     valid = feasible(env, actions)
-    selection = "proxy" if proxy is not None else "first_valid"
+    selection = "proxy" if proxy is not None else "first_valid" if first_valid else "simulation"
+    stats = {"proposals": len(actions), "valid_proposals": len(valid), "selection": selection,
+             "planning_rollouts": 0, "scored_rollouts": 0}
     if not len(valid):
-        return [{"proposals": len(actions), "valid_proposals": 0, "executed": False,
-                 "error": None, "action": None, "selection": selection}]
-    predicted = None
-    if proxy is None:
+        return [dict(stats, executed=False, error=None, action=None, reason="no feasible proposal")]
+    if first_valid:
         action = valid[0]
-    else:
+    elif proxy is not None:
         costs = proxy.cost(valid, goal, anchor_tip=np.asarray(reset_tip)[None])
         index = int(costs.argmin())
-        action, predicted = valid[index], float(costs[index])
+        action = valid[index]
+        stats[getattr(proxy, "score_name", "predicted_cost_m")] = float(costs[index])
+    else:
+        planner = planner or TrajectoryPlanner.from_env(env)
+        action, planning = planner.choose(valid, goal, threshold)
+        stats.update(planning)
+        if action is None:
+            return [dict(stats, executed=False, error=None, action=None, reason="no valid planned rollout")]
+    if not execute:
+        return [dict(stats, executed=False, error=None, action=action, selected_only=True)]
     env.reset(goal)
     result = env.execute(action, record_full=False)
-    stats = {"proposals": len(actions), "valid_proposals": len(valid), "selection": selection,
-             "predicted_cost_m": predicted}
     if not result["valid"]:
         return [dict(stats, executed=result["executed"], error=None, action=action,
                      reason=result.get("reason"))]

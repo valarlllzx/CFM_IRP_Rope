@@ -23,3 +23,13 @@ def test_trajectory_resampling_and_error():
     distance, error = goal_error(trajectory, [1, 0.02, 0])
     assert distance == 0.02
     np.testing.assert_array_equal(error, [0, 0.02, 0])
+
+
+def test_serialized_duration_bound_is_executable():
+    space = ActionSpace()
+    stored = np.r_[np.tile(space.home, 3), np.repeat(space.duration[1], 3)].astype(np.float32)
+    spline = space.plan(stored)
+    assert spline.x[-1] == 3 * space.duration[1]
+    stored[-1] = np.nextafter(stored[-1], np.float32(np.inf))
+    with pytest.raises(ValueError, match="duration out of bounds"):
+        space.plan(stored)

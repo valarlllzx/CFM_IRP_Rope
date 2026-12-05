@@ -1,3 +1,8 @@
+# Active joint count for both method lines: 3 (12-D actions) or 5 (18-D actions).
+# The raw rollout library is 12-D; 18-D actions are lifted by inserting wrist
+# waypoints at the home posture (envs/trajectory.py::lift_action).
+active_joints: 5
+
 initial_cfm:
   batch_size: 512
   epochs: 60
@@ -5,9 +10,18 @@ initial_cfm:
   width: 128
   threads: 2
   euler_steps: 16
-  # Part 1 draws this many candidates and executes the proxy-best one.
+  # Part 1 draws this many actions before planning one swing.
   max_proposals: 32
   seeds: [17, 31, 75]
+  planning:
+    speed_weight: 0.10
+    min_tip_speed_m_s: 0.45
+    limit_weight: 0.05
+    joint_margin_fraction: 0.05
+    # Weight the mean squared curvature in the most bent 10% of control frames.
+    # Zero restores the previous three-term planner.
+    curvature_weight: 0.10
+    curvature_reference_m_inv: 10.0
 
 # TRACE-style warm-start CEM used to mine Part 1 labels (datasets/build_initial_dataset.py).
 label_mining:

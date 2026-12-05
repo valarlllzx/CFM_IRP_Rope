@@ -161,7 +161,7 @@ class RopeEnv:
                 "joints": self.data.qpos[self.robot.qpos].copy()}
 
     def execute(self, action, on_frame=None, *, record_full=True, record_tcp=False, record_pose=False,
-                record_collision=True):
+                record_collision=True, record_rope=False):
         result = {"action": np.asarray(action), "valid": False,
                   "physical_params": asdict(self.scales), "collision": [False, False, False],
                   "tracking_error": None}
@@ -175,7 +175,7 @@ class RopeEnv:
         commands = spline(np.minimum(times, duration))
         tip = np.empty((count + 1, 3))
         joints = np.empty((count + 1, 6))
-        if record_full:
+        if record_full or record_rope:
             rope = np.empty((count + 1, len(self.body_ids) + 1, 3))
         if record_full or record_tcp or record_pose:
             tcp = np.empty((count + 1, 3))
@@ -185,7 +185,7 @@ class RopeEnv:
         def record(tick):
             tip[tick] = self.data.site_xpos[self.tip_id]
             joints[tick] = self.data.qpos[self.robot.qpos]
-            if record_full:
+            if record_full or record_rope:
                 rope[tick, :-1] = self.data.xpos[self.body_ids]
                 rope[tick, -1] = tip[tick]
             if record_full or record_tcp or record_pose:
@@ -216,7 +216,7 @@ class RopeEnv:
                       tip_trajectory=tip, tip64=resample(times, tip),
                       joint_trajectory=joints, command_trajectory=commands, collision=collision,
                       tracking_error=float(np.max(np.abs(joints[:, :self.space.active_joints] - commands))))
-        if record_full:
+        if record_full or record_rope:
             result["rope_trajectory"] = rope
         if record_full or record_tcp or record_pose:
             result["tcp_trajectory"] = tcp

@@ -12,8 +12,9 @@ from envs.config import config
 from envs.rope_env import RopeEnv, RopeScales
 from envs.trajectory import goal_error
 from models.policy import DynamicsScorer, load_policy
-from scripts.evaluate import _start, library_start, local_limits, physics_overrides
+from scripts.evaluate import DEFAULT_CFM, Proxy, _start, library_start, local_limits, physics_overrides
 from scripts.solve import solve_global_cfm, solve_irp_3d
+from scripts.trajectory_planner import TrajectoryPlanner
 
 
 MANUAL_ACTION = np.array([-0.41, -1.42, 0.72, 0.59, -1.53, 0.55, 0.67, -1.19, 0.36,
@@ -60,7 +61,11 @@ def main():
     parser.add_argument("--goal", nargs=3, type=float)
     parser.add_argument("--physics", default="A", choices=["A", "tip_2g", "length_090"])
     parser.add_argument("--part", choices=("1", "2"), default="2")
-    parser.add_argument("--run", type=Path, help="Part 1 checkpoint folder (contains checkpoint.pt)")
+    parser.add_argument("--run", type=Path, default=DEFAULT_CFM, help="Part 1 checkpoint folder")
+    parser.add_argument("--proxy", type=Path, help="Part 1 selector checkpoint")
+    parser.add_argument("--unknown-length", action="store_true", help="marginalize over training lengths")
+    parser.add_argument("--first-valid", action="store_true", help="Part 1 baseline without selection")
+    parser.add_argument("--planning-physics", choices=("nominal", "matched"), default="nominal")
     parser.add_argument("--dynamics", type=Path, default=Path("runs/irp_3d/checkpoint.pt"))
     parser.add_argument("--out", type=Path, default=Path("runs/demo.gif"))
     parser.add_argument("--seed", type=int, default=17)
@@ -69,19 +74,28 @@ def main():
     torch.set_num_threads(1)
     data, training = config("dataset"), config("train")
     scales = data["train_physics"].get(args.physics)
-    env = RopeEnv(RopeScales(*scales) if scales else RopeScales(), active_joints=3,
+    policy = load_policy(args.run / "checkpoint.pt") if args.part == "1" else None
+    joints = policy.model.field.action_dim // 3 - 1 if policy else training["active_joints"]
+    env = RopeEnv(RopeScales(*scales) if scales else RopeScales(), active_joints=joints,
                   settings_overrides=physics_overrides(args.physics))
     goal = args.goal
     actions, label = [MANUAL_ACTION], "manual"
     if args.part == "1":
-        if goal is None or args.run is None:
-            parser.error("--part 1 requires --goal and --run")
-        policy = load_policy(args.run / "checkpoint.pt")
-        history = solve_global_cfm(env, goal, policy, seed=args.seed,
+        if goal is None:
+            parser.error("--part 1 requires --goal")
+        options = {"unknown_length": True} if args.unknown_length else {"length": env.settings["length"]}
+        if args.unknown_length and not args.proxy:
+            parser.error("--unknown-length requires --proxy")
+        proxy = Proxy(args.proxy, env.space.action_dim, **options) if args.proxy else None
+        planner = None if proxy or args.first_valid else TrajectoryPlanner.from_env(
+            env, matched=args.planning_physics == "matched")
+        history = solve_global_cfm(env, goal, policy, seed=args.seed, proxy=proxy,
+                                   first_valid=args.first_valid, planner=planner, execute=False,
                                    steps=training["initial_cfm"]["euler_steps"],
                                    proposals=training["initial_cfm"]["max_proposals"],
                                    threshold=data["threshold"], reset_tip=env.get_observation()["tip"])
-        actions = [row["action"] for row in history if row.get("error") is not None]
+        actions = [row["action"] for row in history if row["action"] is not None]
+        print(f"Part 1 {history[0]['selection']}: {history[0]['planning_rollouts']} planning rollouts", flush=True)
         label = "Part 1 global CFM"
     elif args.part == "2":
         if goal is None:
@@ -97,7 +111,7 @@ def main():
     if goal is None:
         result = env.execute(MANUAL_ACTION)
         goal = result["tip_trajectory"][round(0.65 * len(result["times"]))]
-    replay(RopeEnv(RopeScales(*scales) if scales else RopeScales(), visual=True, active_joints=3,
+    replay(RopeEnv(RopeScales(*scales) if scales else RopeScales(), visual=True, active_joints=joints,
                    settings_overrides=physics_overrides(args.physics)),
            np.asarray(goal), actions, args.out, label)
 

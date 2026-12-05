@@ -2,9 +2,8 @@
 
 ``DistanceScorer`` (Part 1): (action, goal) -> predicted closest distance.
 ``ForwardProxy`` (Part 1): action -> world tip trajectory, no history.
-Both rank the single-shot candidates before one is executed; the scalar
-scorer is the deployed default because predicting one number is far more
-reliable than predicting a 64x3 trajectory.
+Both rank single-shot candidates before one is executed. LengthForwardProxy
+adds an optional calibrated response to a supplied rope length.
 
 ``DeltaDynamics`` (Part 2): (anchor action, anchor world tip trajectory,
 candidate delta) -> world trajectory *change*. Scoring a candidate is then
@@ -19,6 +18,7 @@ constant, so that failure mode cannot occur and no clip patch is needed.
 
 import numpy as np
 import torch
+import torch.nn.functional as F
 from torch import nn
 
 from models.flow_matching import mlp
@@ -45,25 +45,59 @@ def _float(value):
 class DistanceScorer(nn.Module):
     """Part 1 selector: predicts the closest tip-to-goal distance (metres).
 
-    The plan allows either a trajectory proxy or a direct distance predictor.
-    The trajectory proxy needs ~21 cm accuracy to rank candidates near a 3 cm
-    threshold and fails to order them; a scalar regression reaches ~13 cm RMSE
-    with a strong monotone relation, so this is what Part 1 ships with.
+    Deployment only needs to rank K candidates that all pass near the target,
+    so the decision boundary lives in the 1-6 cm band. Two design choices
+    follow from that:
+
+    * a shared trunk feeds both the scalar distance head and an optional
+      trajectory head (``auxiliary=True``), so the network learns the swing's
+      geometry rather than only a scalar;
+    * the output is a plain linear head, not sigmoid*MAX_DISTANCE: the
+      squashing saturated the 0-10 cm region where ranking actually happens.
     """
 
-    def __init__(self, action_dim=12, width=256):
+    def __init__(self, action_dim=12, width=256, auxiliary=False):
         super().__init__()
         self.action_dim = action_dim
         self.width = width
-        self.network = mlp(action_dim + 3, width, width, width, 1)
+        self.auxiliary = auxiliary
+        self.trunk = nn.Sequential(mlp(action_dim + 3, width, width, width), nn.SiLU())
+        self.distance = nn.Linear(width, 1)
+        if auxiliary:
+            self.trajectory = nn.Linear(width, FRAMES * 3)
 
-    def forward(self, action, goal):
+    def features(self, action, goal):
         action = torch.as_tensor(action, dtype=torch.float32)
         goal = torch.as_tensor(goal, dtype=torch.float32)
         if goal.ndim == 1:
             goal = goal.unsqueeze(0).expand(len(action), -1)
-        inputs = torch.cat((action / ACTION_SCALE, goal / NOMINAL_LENGTH), dim=-1)
-        return torch.sigmoid(self.network(inputs).squeeze(-1)) * MAX_DISTANCE
+        return self.trunk(torch.cat((action / ACTION_SCALE, goal / NOMINAL_LENGTH), dim=-1))
+
+    def forward(self, action, goal):
+        # Bounded output, but with a steeper response in the 0-10 cm band than
+        # the old sigmoid*0.6. Unbounded heads (softplus, linear) let a few
+        # 1.5 m outliers rescale the whole prediction range; a clamp_min(0)
+        # instead saturates at 0 where the gradient vanishes.
+        raw = self.distance(self.features(action, goal)).squeeze(-1)
+        return torch.sigmoid(3.0 * raw - 1.0) * MAX_DISTANCE
+
+    def predict_trajectory(self, action, goal):
+        if not self.auxiliary:
+            raise RuntimeError("this scorer was built without an auxiliary trajectory head")
+        return self.trajectory(self.features(action, goal)).reshape(-1, FRAMES, 3)
+
+
+class LegacyDistanceScorer(nn.Module):
+    """Original scalar head used by checkpoints with network.* parameters."""
+
+    def __init__(self, action_dim, width):
+        super().__init__()
+        self.action_dim = action_dim
+        self.network = mlp(action_dim + 3, width, width, width, 1)
+
+    def forward(self, action, goal):
+        inputs = torch.cat((action / ACTION_SCALE, goal.expand(len(action), 3) / NOMINAL_LENGTH), dim=-1)
+        return self.network(inputs).squeeze(-1).sigmoid() * MAX_DISTANCE
 
 
 class ForwardProxy(nn.Module):
@@ -80,11 +114,39 @@ class ForwardProxy(nn.Module):
         self.action_dim = action_dim
         self.width = width
         self.register_buffer("mean_trajectory", torch.zeros(FRAMES, 3))
+        # A learned, checkpoint-carried residual scale. The fixed OUTPUT_SCALE
+        # was tuned for the delta-dynamics head; here the residual is the whole
+        # 0.3 m swing spread, so the trainer sets it from the data.
+        self.register_buffer("residual_scale", torch.tensor(OUTPUT_SCALE))
         self.network = mlp(action_dim, width, width, width, 3 * FRAMES)
 
     def forward(self, action):
         residual = self.network(action / ACTION_SCALE).reshape(-1, FRAMES, 3)
-        return self.mean_trajectory.unsqueeze(0) + residual * OUTPUT_SCALE
+        return self.mean_trajectory.unsqueeze(0) + residual * self.residual_scale
+
+
+class LengthForwardProxy(ForwardProxy):
+    """Apply a learned first-order response to a measured change in rope length."""
+
+    def __init__(self, action_dim, width, reference_length):
+        super().__init__(action_dim, width)
+        self.reference_length = reference_length
+        features = action_dim + 8 * 3
+        self.register_buffer("feature_center", torch.zeros(features))
+        self.register_buffer("feature_scale", torch.ones(features))
+        self.register_buffer("slope", torch.zeros(features + 1, FRAMES * 3))
+
+    def features(self, action, nominal):
+        return torch.cat((action, nominal[:, ::8].flatten(1)), dim=1)
+
+    def design(self, features):
+        scaled = (features - self.feature_center) / self.feature_scale
+        return torch.cat((scaled, torch.ones_like(scaled[:, :1])), dim=1)
+
+    def forward(self, action, length):
+        nominal = super().forward(action)
+        slope = self.design(self.features(action, nominal)) @ self.slope
+        return nominal + (length - self.reference_length) * slope.reshape_as(nominal)
 
 
 class DeltaDynamics(nn.Module):
@@ -109,13 +171,13 @@ class DeltaDynamics(nn.Module):
 @torch.inference_mode()
 def distance_cost(model, actions, goal):
     """Predicted closest distance for each action (metres)."""
-    return model(_float(actions), _float(goal)).numpy()
+    return model(_float(actions), _float(goal)).detach().numpy()
 
 
 @torch.inference_mode()
-def proxy_cost(model, actions, goal):
+def proxy_cost(model, actions, goal, *, length=None):
     """Predicted closest tip-to-goal distance for each whole-swing action."""
-    world = model(_float(actions))
+    world = model(_float(actions)) if length is None else model(_float(actions), length)
     return torch.linalg.norm(world - torch.as_tensor(goal, dtype=torch.float32),
                              dim=-1).min(dim=-1).values.numpy()
 

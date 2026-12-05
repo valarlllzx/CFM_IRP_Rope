@@ -7,7 +7,7 @@ UR5e 做一次连续甩动，使 0.6 m 绳索的自由端轨迹经过三维目�
 | | Part 1：单次全局 CFM | Part 2：三维 IRP |
 |---|---|---|
 | 生成 | 条件流匹配，输入只有目标 | 无生成模型，高斯扰动当前锚点 |
-| 评价 | 无历史前向轨迹代理 | 三维 Delta Dynamics（世界坐标） |
+| 评价 | 在独立 MuJoCo 规划环境回放可行候选，按轨迹代价选优 | 三维 Delta Dynamics（世界坐标） |
 | 迭代 | 无，只执行 1 次 | ≤5 次，Best-So-Far 锚点 + 自适应半径 CEM |
 | 指标 | SR@1 | SR@5 |
 
@@ -31,11 +31,25 @@ UR5e 做一次连续甩动，使 0.6 m 绳索的自由端轨迹经过三维目�
 .venv/Scripts/python.exe -m scripts.train_irp --seed 17 --out runs/irp_3d
 .venv/Scripts/python.exe -m scripts.evaluate --parts 2 --goals 100 --workers 6
 
-# Part 1：训练全局 CFM 与前向代理 → 单次评估
-.venv/Scripts/python.exe -m scripts.train_initial --seed 17 --out runs/global_cfm
-.venv/Scripts/python.exe -m scripts.train_proxy --out runs/global_cfm/proxy
-.venv/Scripts/python.exe -m scripts.evaluate --parts 1 --model-dir runs/global_cfm \
-    --proxy runs/global_cfm/proxy/checkpoint.pt
+# Part 1：固定使用标称绳规划，每个目标最多 32 次候选仿真，最终执行一次
+.venv/Scripts/python.exe -m scripts.evaluate --parts 1 --planning-physics nominal --out runs/part1_simulation/nominal
+
+# 已知测试绳物理参数时，复制到独立规划环境
+.venv/Scripts/python.exe -m scripts.evaluate --parts 1 --physics length_090 --planning-physics matched --out runs/part1_simulation/matched
+
+# 复现旧的学习选择器对照
+.venv/Scripts/python.exe -m scripts.train_length_proxy
+.venv/Scripts/python.exe -m scripts.evaluate --parts 1 \
+    --proxy runs/part1_controlled/length_proxy/checkpoint.pt --out runs/part1_controlled/length
+
+# 绳长未知时，按训练绳长的平均软失败率选择动作
+.venv/Scripts/python.exe -m scripts.evaluate --parts 1 --unknown-length \
+    --proxy runs/part1_controlled/length_proxy/checkpoint.pt --out runs/part1_controlled/blind
+
+# 在同一批候选上比较两个选择器；逐个仿真仅用于计算事后上限
+.venv/Scripts/python.exe -m scripts.compare_cfm --physics length_090 \
+    --proxies runs/global_cfm_dense/proxy_traj_wide/checkpoint.pt runs/part1_controlled/length_proxy/checkpoint.pt \
+    --out runs/part1_controlled/short_oracle.json
 
 # 可视化与基准
 .venv/Scripts/python.exe -m scripts.benchmark_sim --count 100 --all-physics
@@ -43,6 +57,20 @@ UR5e 做一次连续甩动，使 0.6 m 绳索的自由端轨迹经过三维目�
 ```
 
 `scripts.evaluate` 在缺少 checkpoint 时会自动跳过对应方法线。
+
+## Part 1 候选轨迹代价
+
+CFM 读取三维目标并一次生成候选。关节位置、速度、加速度和分段时长须通过样条规划检查。每个可行候选均从同一静止状态开始仿真，数值失败的候选丢弃。按全部控制帧计算无量纲代价：
+
+`J = d / 0.03 + 0.10 × max(0, 1 − v / 0.45)² + 0.05 × max(0, 1 − m / 0.05)² + 0.10 × (κ / 10)²`
+
+`d` 是绳端到目标的最近距离（m），`v` 是最近帧绳端速度（m/s），`m` 是整段预测轨迹中主动关节距最近位置限位的最小余量，按各关节活动范围归一化。
+
+`κ` 表示绳身弯曲程度（m⁻¹）。每个控制帧用相邻绳段的转角除以两段平均长度，得到各节点曲率；沿绳长加权平均曲率平方，再取整次挥动中弯曲最强的 10% 控制帧平均并开方。直绳的曲率项为零，局部折弯和挥动途中的急弯都会增加代价。将 `curvature_weight` 设为 0 可复现原三项代价。
+
+权重和参考值位于 `configs/train.yaml` 的 `initial_cfm.planning`，距离尺度取自 `configs/dataset.yaml` 的成功阈值。将三个辅助权重设为 0 即按最近距离排序。执行成功仍按 3 cm 判定。
+
+默认 `nominal` 使用 60 cm 标称绳规划。`matched` 使用当前执行环境的物理参数，用于评估模型完全匹配的情形。`summary.json` 分别统计候选仿真和最终执行次数，逐目标文件记录所选动作的四项代价、规划曲率及其执行误差。
 
 ## 数据与接口
 
@@ -85,5 +113,6 @@ runs/        global_cfm/ 与 irp_3d/
 ## 已知状态
 
 - Part 2 的三维 Delta Dynamics 已修正归一化（固定物理尺度，不再逐帧 z-score，短绳不再需要 ±6 裁剪）。
-- Part 1 的轨迹代理（预测 64×3 轨迹）RMSE 约 21–28 cm，无法在 3 cm 阈值附近排序候选；已改为标量距离预测器（RMSE 13.9 cm，相关性 +0.778），单次评估 SR@1 从 7.5% 提升到 15.0%（40 个目标，标称 A）。
+- Part 1 默认加载 `runs/global_cfm_dense` 并用 MuJoCo 规划。历史轨迹选择器可通过 `--proxy runs/global_cfm_dense/proxy_traj_wide/checkpoint.pt` 复现。该选择器在 100 个测试目标、种子 17、每目标 32 个候选时，标称绳、2 g 配重及 54 cm 短绳的 SR@1 分别为 81%、71%、23%。
+- 长度条件实验使用仿真配置提供的精确绳长。生成器仍只看目标，选择器按提供的长度修正预测轨迹；54 cm 留作测试。三种条件的 SR@1 分别为 81%、71%、72%。指定 `--unknown-length` 时，选择器对 57、60、63 cm 等权评分，三种条件的结果为 76%、66%、27%。
 - Part 2 的完整 SR@5 基准尚未运行，需要先完成 `build_irp_dataset` 全量采集。

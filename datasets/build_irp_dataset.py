@@ -21,7 +21,7 @@ import numpy as np
 
 from envs.config import config
 from envs.rope_env import RopeEnv, RopeScales
-from envs.trajectory import resample
+from envs.trajectory import lift_action, resample
 
 
 OUT = Path("data/irp/transitions.h5")
@@ -67,7 +67,7 @@ def anchor_batch(job):
     for index in picks:
         anchor = np.asarray(actions[index], dtype=float)
         if active_joints == 5:
-            anchor = np.r_[anchor[:9], env.space.home[3:], anchor[9:]]
+            anchor = lift_action(anchor, 5, env.space.home)
         env.reset()
         base = env.execute(anchor, record_full=False, record_tcp=True, record_collision=False)
         if not base["valid"]:
@@ -117,7 +117,8 @@ def main():
     parser.add_argument("--out", type=Path, default=OUT)
     parser.add_argument("--per-physics", type=int, default=1200)
     parser.add_argument("--workers", type=int, default=4)
-    parser.add_argument("--active-joints", type=int, choices=(3, 5), default=3)
+    parser.add_argument("--active-joints", type=int, choices=(3, 5),
+                        default=config("train").get("active_joints", 3))
     args = parser.parse_args()
     build(args.out, args.per_physics, args.workers, args.active_joints)
 

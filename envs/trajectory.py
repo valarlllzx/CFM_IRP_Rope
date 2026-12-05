@@ -49,8 +49,12 @@ class ActionSpace:
         action = np.asarray(action, dtype=float)
         if action.shape != (self.action_dim,) or not np.isfinite(action).all():
             raise ValueError(f"expected a finite {self.action_dim}-D action")
-        if np.any(action < self.minimum) or np.any(action > self.maximum):
+        # HDF5 labels and policy outputs store waypoints in float32. Accept
+        # exactly the rounded representation of each bound, then plan in float64.
+        if (np.any(action < np.minimum(self.minimum, self.minimum.astype(np.float32))) or
+                np.any(action > np.maximum(self.maximum, self.maximum.astype(np.float32)))):
             raise ValueError("waypoint or duration out of bounds")
+        action = np.clip(action, self.minimum, self.maximum)
         q = np.vstack([self.home, action[:-3].reshape(3, self.active_joints)])
         spline = CubicSpline(np.r_[0, np.cumsum(action[-3:])], q, bc_type="clamped")
         lo, hi, speed, accel = _cubic_peaks(spline)
@@ -93,6 +97,26 @@ class ActionSpace:
 def resample(times, points, count=64):
     return np.column_stack([np.interp(np.linspace(times[0], times[-1], count),
                                      times, axis) for axis in points.T])
+
+
+def lift_action(action, active_joints, home):
+    """Widen a 3-joint action to ``active_joints`` by inserting wrist waypoints.
+
+    The raw rollout library is 12-D (3 joints). Part 2 and the 5-joint Part 1
+    line need 18-D actions, so the wrist waypoints are inserted at the home
+    posture. The caller can perturb them afterwards; keeping them at home is a
+    valid, in-bounds starting point.
+    """
+    action = np.asarray(action, dtype=float)
+    if active_joints == 3:
+        return action
+    if active_joints != 5:
+        raise ValueError("expected 3 or 5 active joints")
+    if action.shape[-1] != 12:
+        raise ValueError(f"cannot lift a {action.shape[-1]}-D action to 5 joints")
+    points = action[:-3].reshape(3, 3)
+    wrist = np.tile(np.asarray(home, dtype=float)[3:5], (3, 1))
+    return np.r_[np.column_stack((points, wrist)).ravel(), action[-3:]]
 
 
 def goal_error(trajectory, goal):
