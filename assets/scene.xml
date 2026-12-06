@@ -1,16 +1,15 @@
 <mujoco model="UR5e cable swing">
-  <option timestep="0.002" integrator="implicitfast" solver="Newton" iterations="24"/>
-  <extension><plugin plugin="mujoco.elasticity.cable"/></extension>
+  <option timestep="0.002" integrator="discrete" solver="Newton" iterations="24"/>
   <visual>
     <headlight ambient="0.35 0.35 0.35" diffuse="0.65 0.65 0.65"/>
     <global offwidth="960" offheight="720"/>
   </visual>
   <worldbody>
-    <light pos="0 -1 3" dir="0 0 -1" directional="true"/>
-    <geom name="ground" type="plane" size="2 2 0.1" rgba="0.20 0.23 0.27 1"/>
-    <body name="goal_marker" mocap="true" pos="0 0 -1">
-      <geom type="sphere" size="0.014" rgba="0.3 1 0.45 0.8" contype="0" conaffinity="0"/>
+    <light pos="0 1.5 3.2" dir="0 0 -1" directional="true"/>
+    <geom name="ground" type="plane" size="3 3 0.1" rgba="0.20 0.23 0.27 1"/>
+    <body name="goal_marker" mocap="true" pos="0 2.0 -1">
+      <geom type="sphere" size="0.020" rgba="0.3 1 0.45 0.8" contype="0" conaffinity="0"/>
     </body>
-    <camera name="overview" pos="2.38 -1.65 1.65" xyaxes="0.625 0.781 0 -0.328 0.262 0.907"/>
+    <camera name="overview" pos="3.15 0.55 2.05" xyaxes="-0.25 0.97 0 -0.15 -0.04 0.99"/>
   </worldbody>
 </mujoco>

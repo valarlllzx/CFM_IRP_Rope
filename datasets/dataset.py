@@ -11,13 +11,24 @@ class Normalizer:
 
     @classmethod
     def fit(cls, rows, goal_scale=None):
-        stats = {key: (value.mean(0), value.std(0, unbiased=False).clamp_min(1e-5))
-                 for key, value in rows.items()}
+        stats = {}
+        for key, value in rows.items():
+            mean = value.mean(0)
+            std = value.std(0, unbiased=False).clamp_min(1e-5)
+            if key == "goal" and value.shape[-1] == 5:
+                # Keep unit-circle direction (cos theta, sin theta) unscaled in [-1, 1].
+                mean = mean.clone()
+                std = std.clone()
+                mean[3:] = 0.0
+                std[3:] = 1.0
+            stats[key] = (mean, std)
         if goal_scale is not None:
             if not np.isfinite(goal_scale) or goal_scale <= 0:
                 raise ValueError("goal scale must be positive and finite")
             origin = torch.zeros_like(stats["goal"][0])
-            stats["goal"] = (origin, torch.full_like(origin, goal_scale))
+            scale = torch.ones_like(origin)
+            scale[:3] = goal_scale
+            stats["goal"] = (origin, scale)
         return cls(stats)
 
     def encode(self, rows):

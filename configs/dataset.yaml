@@ -1,18 +1,23 @@
 seed: 751
-threshold: 0.03
+# Success threshold: a swing succeeds when the closest tip approach is <= this.
+threshold: 0.05
+angle_threshold_deg: 10.0
+# Spatial-split boundary margin, kept independent of the success threshold.
+split_margin: 0.01
 voxel: 0.05
 region: 0.15
 min_support: 3
-min_tip_displacement: 0.12
-min_tip_speed: 0.45
+min_tip_displacement: 0.25
+min_tip_speed: 1.0
 trace:
   min_joint_margin: 0.025
   max_curvature_m_inv: 16.0
-  cell_size_m: 0.025
+  cell_size_m: 0.03
   workspace_quantiles: [0.01, 0.99]
 relabels: 5
 max_initial_labels: 8
 improvement: 0.015
+# Multipliers for rope mass, Young's modulus, shear modulus, and flex damping.
 train_physics:
   A: [1.0, 1.0, 1.0, 1.0]
   T1: [0.80, 0.72, 0.84, 0.85]

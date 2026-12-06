@@ -1,70 +1,52 @@
-# Active joint count for both method lines: 3 (12-D actions) or 5 (18-D actions).
-# The raw rollout library is 12-D; 18-D actions are lifted by inserting wrist
-# waypoints at the home posture (envs/trajectory.py::lift_action).
+# Active joint count for Part 1: 5 active joints (excluding wrist_3 along the stick)
+# 4 evenly timed waypoints x 5 joints + 1 duration = 21-D action (Paper V-A).
 active_joints: 5
 
 initial_cfm:
   batch_size: 512
-  epochs: 60
+  epochs: 80
   learning_rate: 0.001
   width: 512
   blocks: 6
-  goal_bands: 4
+  goal_dim: 5          # 3D position + 2D arrival direction (cos theta, sin theta)
+  goal_bands: 0        # Direct conditioning (matches Paper IV-B2, 11.32 M params)
   goal_scale_m: 0.60
-  solver: heun
-  time_logit_mean: 0.7
-  condition_dropout: 0.10
-  guidance: 1.50
-  temperature: 0.70
+  solver: euler
+  time_logit_mean: null
+  condition_dropout: 0.0
+  guidance: 1.0
+  temperature: 1.0
   ema_decay: 0.99
-  threads: 2
-  euler_steps: 16
-  # Part 1 draws this many actions before planning one swing.
-  max_proposals: 32
+  threads: 4
+  euler_steps: 50      # Paper IV-B2: 50 Euler steps
+  max_proposals: 64    # Paper IV-B2: 64 independent noise samples
   seeds: [17, 31, 75]
   planning:
-    speed_weight: 0.10
-    min_tip_speed_m_s: 0.45
-    limit_weight: 0.05
-    joint_margin_fraction: 0.05
-    # Weight the mean squared curvature in the most bent 10% of control frames.
-    # Zero restores the previous three-term planner.
-    curvature_weight: 0.10
-    curvature_reference_m_inv: 10.0
+    # Paper Eq. (4): J = L_target + L_spd + L_lim + L_curv
+    # L_target: pos_err / threshold + direction_weight * (angle_err_deg / angle_threshold_deg)
+    direction_weight: 1.0
+    angle_threshold_deg: 10.0
+    # L_spd: penalizes insufficient tip speed (Paper IV-B1)
+    speed_weight: 0.50
+    min_tip_speed_m_s: 1.0
+    # L_lim: joint-position / joint-velocity margin ramps + collision penalty
+    limit_weight: 0.25
+    joint_margin_fraction: 0.025
+    velocity_margin_fraction: 0.05
+    # L_curv: favors extended, smooth rope motion without penalizing valid whip waves
+    curvature_weight: 0.25
+    curvature_reference_m_inv: 6.0
 
-# TRACE-style warm-start CEM used to mine Part 1 labels (datasets/build_initial_dataset.py).
-label_mining:
-  # Accept only labels with d_min <= margin, tighter than the 3 cm hit threshold.
-  label_margin: 0.015
-  starts_per_goal: 3
-  warm_radius: 0.10
-  warm_candidates: 6
+# TRACE Algorithm 1 data generation (Paper IV-B1)
+trace:
+  num_targets: 400
+  val_targets: 100
+  test_targets: 100
+  passes: 2
   cem_population: 16
-  cem_generations: 4
-  # Minimum normalized action separation between accepted labels (keeps both swing modes).
-  min_action_separation: 0.35
-  # If no high-margin solution is found, still keep library actions within the
-  # 3 cm hit threshold rather than leaving the goal with no supervision.
-  fallback_labels: true
-
-irp:
-  # Part 2: 3-D delta dynamics + adaptive CEM. No CFM, no scalar critic.
-  width: 256
-  batch_size: 256
-  epochs: 30
-  learning_rate: 0.001
-  weight_decay: 1e-5
-  threads: 2
-  # Local delta bounds used by the solver and by the sampled training data.
-  local_angle_limit_rad: 0.12
-  local_duration_limit_s: 0.08
-  # Multi-scale perturbation radii, as fractions of the local limits.
-  radii: [1.0, 0.45, 0.2]
-  max_trials: 5
-  proposals: 16
-  cem_rounds: 2
-  cem_batch: 64
-  # Shrink the sampling radius once the best error drops below this (metres).
-  fine_threshold_m: 0.08
-  fine_scale: 0.3
-  seeds: [17, 31, 75]
+  cem_generations: 3
+  cem_elite_frac: 0.25
+  warm_noise_scale: 0.12
+  refine_neighbors: 2
+  hindsight_stride: 2
+  hindsight_max_per_swing: 32

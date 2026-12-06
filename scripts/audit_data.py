@@ -1,4 +1,4 @@
-"""Check raw split disjointness, spatial split rules and exact label criteria."""
+"""Check TRACE dataset integrity, spatial split rules and cone workspace bounds."""
 
 import argparse
 import json
@@ -7,70 +7,57 @@ from pathlib import Path
 import h5py
 import numpy as np
 
-from datasets.build_workspace import RolloutIndex, region_mask
-from envs.config import config
-
-
-def _errors(trajectory, ids, goals):
-    residual = goals[:, None] - trajectory[ids]
-    squared = np.sum(residual * residual, axis=2)
-    squared[~np.isfinite(squared)] = np.inf
-    locations = squared.argmin(axis=1)
-    return residual[np.arange(len(ids)), locations], np.sqrt(squared.min(axis=1))
+from datasets.build_workspace import region_mask
+from envs.config import DATA_DIR, RUNS_DIR, config
+from envs.trajectory import workspace_cone_mask
 
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--out", type=Path, default=Path("runs/data_audit.json"))
+    parser.add_argument("--out", type=Path, default=RUNS_DIR / "data_audit.json")
     args = parser.parse_args()
     settings = config("dataset")
-    audit = {"rollouts": {}, "initial": {}}
-    seen = set()
-    for split in ("train", "val", "test"):
-        audit["rollouts"][split] = {}
-        with h5py.File(f"data/raw/{split}.h5") as raw:
-            assert raw.attrs["split"] == split
-            for name, group in raw.items():
-                actions = group["action"][:]
-                keys = {action.tobytes() for action in actions}
-                assert len(keys) == len(actions) and not (seen & keys), (split, name)
-                seen.update(keys)
-                audit["rollouts"][split][name] = {
-                    "valid": len(actions), "numerical_rejections": int(group.attrs["simulation_rejections"])}
-    for split in ("train", "val"):
-        audit["initial"][split] = {}
-        with h5py.File(f"data/raw/{split}.h5") as raw, h5py.File("data/initial/labels.h5") as initial:
-            for name, group in raw.items():
-                tip, actions = group["tip_trajectory"][:], group["action"][:]
-                basic = initial[split][name]
-                goals = basic["goal"][:]
-                assert region_mask(goals, split, settings).all()
-                audit["initial"][split][name] = len(goals)
-                for left in range(0, len(goals), 5000):
-                    sl = slice(left, left + 5000)
-                    target = basic["rollout_id"][sl]
-                    np.testing.assert_array_equal(actions[target], basic["action"][sl])
-                    _, distance = _errors(tip, target, goals[sl])
-                    assert np.all(distance < settings["threshold"])
-    with h5py.File("data/raw/test.h5") as raw, np.load("data/workspace.npz") as workspace:
+    env_cfg = config("env")
+    audit = {"initial": {}, "attrs": {}}
+    with h5py.File(DATA_DIR / "initial/dense_trace.h5") as initial:
+        audit["attrs"] = {k: (v.tolist() if hasattr(v, "tolist") else v)
+                          for k, v in initial.attrs.items()}
+        seen_actions = set()
+        for split in ("train", "val"):
+            audit["initial"][split] = {}
+            for name, labels in initial[split].items():
+                trace = initial[f"trajectories/{split}/{name}"]
+                goals = labels["goal"][:]
+                actions = labels["action"][:]
+                ids = labels["trajectory_id"][:]
+                frames = labels["frame"][:]
+                offsets = trace["offsets"][:]
+                assert np.all((frames >= 0) & (frames < offsets[ids + 1] - offsets[ids]))
+                assert region_mask(goals[:, :3], split, settings).all()
+                assert workspace_cone_mask(goals[:, :3], env_cfg).all()
+                np.testing.assert_array_equal(trace["action"][:][ids], actions)
+                np.testing.assert_array_equal(trace["rope_nodes"][:, -1][offsets[ids] + frames], goals[:, :3])
+                keys = {row.tobytes() for row in trace["action"][:]}
+                if split == "train":
+                    seen_actions.update(keys)
+                else:
+                    assert not (seen_actions & keys), "train and val share swing actions"
+                curv = trace["curvature_m_inv"][:]
+                spd = trace["peak_speed_m_s"][:]
+                audit["initial"][split][name] = {
+                    "labels": len(goals),
+                    "swings": len(trace["action"]),
+                    "median_curvature_m_inv": float(np.median(curv)),
+                    "median_peak_speed_m_s": float(np.median(spd)),
+                }
+    with np.load(DATA_DIR / "workspace.npz") as workspace:
         goals = workspace["goals"]
-        assert region_mask(goals, "test", settings).all()
-        nominal = RolloutIndex(raw["A"], settings, raw.attrs["control_dt"])
-        support = [len(nominal.neighbors(goal, settings["threshold"] - 1e-6)) for goal in goals]
-        assert min(support) >= settings["min_support"]
-        coverage = {"A": len(support)}
-        for name, group in raw.items():
-            if name == "A":
-                continue
-            index = RolloutIndex(group, settings, raw.attrs["control_dt"])
-            coverage[name] = sum(bool(len(index.neighbors(goal, settings["threshold"] - 1e-6)))
-                                 for goal in goals)
-        audit["tests"] = {"goals": len(goals), "minimum_nominal_goal_support": min(support),
-                          "median_nominal_goal_support": float(np.median(support)),
-                          "empirical_coverage_by_physics": coverage}
+        assert region_mask(goals[:, :3], "test", settings).all()
+        assert workspace_cone_mask(goals[:, :3], env_cfg).all()
+        audit["tests"] = {"goals": len(goals), "goal_dim": int(goals.shape[1])}
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text(json.dumps(audit, indent=2), encoding="utf-8")
-    print("Data audit passed", audit["tests"], flush=True)
+    print("Data audit passed", audit, flush=True)
 
 
 if __name__ == "__main__":

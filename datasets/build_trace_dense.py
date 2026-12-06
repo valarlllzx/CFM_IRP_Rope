@@ -10,12 +10,18 @@ from tempfile import NamedTemporaryFile
 import h5py
 import numpy as np
 
-from datasets.build_dense_labels import dynamic_mask
 from datasets.build_workspace import cells, region_mask
 from datasets.trace_quality import execute_trace, quality
-from envs.config import config
+from envs.config import DATA_DIR, config
 from envs.rope_env import RopeEnv
 from envs.trajectory import ActionSpace, resample
+
+
+def dynamic_mask(tips, settings, period):
+    """Frames where the rope is genuinely swinging, not resting."""
+    velocity = np.linalg.norm(np.diff(tips, axis=1, prepend=tips[:, :1]), axis=2) / period
+    travel = np.linalg.norm(tips - tips[:, :1], axis=2)
+    return (velocity >= settings["min_tip_speed"]) & (travel >= settings["min_tip_displacement"])
 
 
 def workspace_bounds(training_targets, quantiles):
@@ -28,8 +34,8 @@ def workspace_bounds(training_targets, quantiles):
 
 def source_hits(group, threshold):
     """Retained helper: screen rows hitting their original mining goal."""
-    if group["action"].shape[1:] != (18,) or group["tip64"].shape[1:] != (64, 3):
-        raise ValueError("TRACE source must contain 18-D actions and 64-frame 3-D tip positions")
+    if group["action"].shape[1:] != (21,) or group["tip64"].shape[1:] != (64, 3):
+        raise ValueError("TRACE source must contain 21-D actions and 64-frame 3-D tip positions")
     hits = {}
     passing = 0
     for start in range(0, len(group["action"]), 4096):
@@ -51,8 +57,8 @@ def source_candidates(group, split, bounds, settings, max_actions=0, cell_width=
     600 sparse mining goals), any dynamic, kinematically clean swing yields
     exact hindsight labels across every spatial cell it traverses.
     """
-    if group["action"].shape[1:] != (18,) or group["tip64"].shape[1:] != (64, 3):
-        raise ValueError("TRACE source must contain 18-D actions and 64-frame 3-D tip positions")
+    if group["action"].shape[1:] != (21,) or group["tip64"].shape[1:] != (64, 3):
+        raise ValueError("TRACE source must contain 21-D actions and 64-frame 3-D tip positions")
     actions = group["action"][:]
     tips = group["tip64"][:]
     goals = group["goal"][:]
@@ -290,8 +296,8 @@ def build(source, out, workers, width=None, max_train=25000, max_val=0, per_voxe
 
 def main():
     cli = argparse.ArgumentParser()
-    cli.add_argument("--source", type=Path, default=Path("data/initial/selector_rows_large.h5"))
-    cli.add_argument("--out", type=Path, default=Path("data/initial/dense_trace.h5"))
+    cli.add_argument("--source", type=Path, default=DATA_DIR / "initial/swings.h5")
+    cli.add_argument("--out", type=Path, default=DATA_DIR / "initial/dense_trace.h5")
     cli.add_argument("--workers", type=int, default=8)
     cli.add_argument("--voxel", type=float)
     cli.add_argument("--per-voxel", type=int, default=1)

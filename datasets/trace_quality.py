@@ -6,7 +6,7 @@ from scripts.trajectory_planner import rope_curvature
 
 
 def execute_trace(env, action, goal=None):
-    env.reset(goal)
+    env.reset(goal[:3] if goal is not None else None)
     return env.execute(action, record_full=False, record_rope=True,
                        record_collision=True, collision_substeps=True)
 

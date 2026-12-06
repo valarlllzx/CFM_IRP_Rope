@@ -21,6 +21,8 @@ BAD_WARNINGS = np.array([int(warning) for warning in (
 
 @dataclass(frozen=True)
 class RopeScales:
+    """Multipliers for rope mass, Young's modulus (bend), shear (twist), and damping."""
+
     mass: float = 1
     bend: float = 1
     twist: float = 1
@@ -31,17 +33,25 @@ def _values(values):
     return " ".join(str(value) for value in values)
 
 
-def build_model(settings, scales, visual=False, active_joints=3, obstacles=()):
+def build_model(settings, scales, visual=False, active_joints=5, obstacles=()):
     root = ET.parse(ROOT / "assets/scene.xml").getroot()
     arm = ET.parse(ROOT / "assets/ur5e/ur5e.xml").getroot()
     arm.find("compiler").set("meshdir", (ROOT / "assets/ur5e/assets").as_posix())
     for tag in ("compiler", "default", "asset", "actuator"):
         root.append(arm.find(tag))
     base = arm.find("worldbody/body")
-    base.set("pos", f'0 0 {settings["base_height"]}')
+    base_pos = settings.get("base_pos", [0.0, 0.0, settings.get("base_height", 1.7)])
+    base_euler = settings.get("base_euler_deg", [-90.0, 0.0, 0.0])
+    base.set("pos", _values(base_pos))
+    base_quat = np.roll(Rotation.from_euler("xyz", base_euler, degrees=True).as_quat(), 1)
+    base.set("quat", _values(base_quat))
     root.find("worldbody").append(base)
-    if visual and settings["base_height"] > 0:
-        height = settings["base_height"] / 2
+    if base_euler[0] == -90 and abs(base_pos[1]) < 1e-6:
+        ET.SubElement(root.find("worldbody"), "geom", name="wall", type="box",
+                      size="2.0 0.05 1.5", pos="0 -0.055 1.5",
+                      rgba="0.24 0.27 0.31 1", contype="1", conaffinity="1")
+    elif visual and base_pos[2] > 0:
+        height = base_pos[2] / 2
         ET.SubElement(root.find("worldbody"), "geom", name="pedestal", type="cylinder",
                       size=f"0.105 {height}", pos=f"0 0 {height}",
                       rgba="0.29 0.33 0.38 1", contype="0", conaffinity="0")
@@ -66,24 +76,45 @@ def build_model(settings, scales, visual=False, active_joints=3, obstacles=()):
             actuator.attrib.update(gainprm="450", biasprm="0 -450 -15")
     flange = base.find(".//body[@name='wrist_3_link']")
     tcp = flange.find("site")
-    tcp.attrib.update(pos="0 0.115 0", name="tcp")
-    plain = mj.MjModel.from_xml_string(ET.tostring(root, encoding="unicode"))
-    data = mj.MjData(plain)
-    data.qpos[:6] = settings["home"]
-    mj.mj_kinematics(plain, data)
-    local = data.body("wrist_3_link").xmat.reshape(3, 3)
-    down_frame = Rotation.from_euler("y", 90, degrees=True).as_matrix()
-    quat = np.roll(Rotation.from_matrix(local.T @ down_frame).as_quat(), 1)
+    flange_y = 0.10
+    stick_length = float(settings.get("stick_length", 0.0))
+    stick_radius = float(settings.get("stick_radius", 0.010))
+    stick_mass = float(settings.get("stick_mass", 0.05))
+    tip_y = flange_y + stick_length if stick_length > 0 else 0.115
+    if stick_length > 0:
+        ET.SubElement(flange, "geom", name="stick_visual", type="capsule",
+                      fromto=f"0 {flange_y} 0 0 {tip_y} 0", size=str(stick_radius),
+                      mass=str(stick_mass), rgba="0.12 0.13 0.15 1", contype="0", conaffinity="0")
+        col_end = max(flange_y + 0.02, tip_y - 0.03)
+        ET.SubElement(flange, "geom", name="stick_collision", type="capsule",
+                      fromto=f"0 {flange_y} 0 0 {col_end} 0", size=str(stick_radius),
+                      mass="0", contype="1", conaffinity="1", group="3")
+    tcp.attrib.update(pos=f"0 {tip_y} 0", name="tcp")
+    pin_ids = str(settings.get("pin", "0 1"))
+    pinned_count = len(pin_ids.split())
+    if pinned_count >= 2:
+        # Align mount +X with wrist_3_link +Y (the stick axis) so the root tangent stays clamped.
+        quat = np.roll(Rotation.from_euler("z", 90, degrees=True).as_quat(), 1)
+    else:
+        plain = mj.MjModel.from_xml_string(ET.tostring(root, encoding="unicode"))
+        data = mj.MjData(plain)
+        data.qpos[:6] = settings["home"]
+        mj.mj_kinematics(plain, data)
+        local = data.body("wrist_3_link").xmat.reshape(3, 3)
+        down_frame = Rotation.from_euler("y", 90, degrees=True).as_matrix()
+        quat = np.roll(Rotation.from_matrix(local.T @ down_frame).as_quat(), 1)
     mount = ET.SubElement(flange, "body", name="cable_mount", pos=tcp.get("pos"), quat=_values(quat))
-    cable = ET.parse(ROOT / "assets/rope.xml").getroot()
-    cable.attrib.update(count=f'{settings["links"] + 1} 1 1', size=str(settings["length"]))
-    for field in cable.find("plugin"):
-        key = field.get("key")
-        field.set("value", str(settings[key] * getattr(scales, key)))
-    cable.find("joint").set("damping", str(settings["damping"] * scales.damping))
-    cable.find("geom").attrib.update(size=str(settings["radius"]),
-                                    mass=str(settings["mass"] * scales.mass / settings["links"]))
-    mount.append(cable)
+    rope = ET.parse(ROOT / "assets/rope.xml").getroot()
+    links, length = settings["links"], settings["length"]
+    # MuJoCo divides the mass over all vertices and omits pinned vertices from dynamic bodies.
+    rope_mass = settings["mass"] * scales.mass * (links + 1) / (links + 1 - pinned_count)
+    rope.attrib.update(count=f"{links + 1} 1 1", spacing=f"{length / links} 1 1",
+                       pos=f"{length / 2} 0 0", radius=str(settings["radius"]), mass=str(rope_mass))
+    rope.find("elasticity").attrib.update(young=str(settings["young"] * scales.bend),
+                                         shear=str(settings["shear"] * scales.twist),
+                                         damping=str(settings["damping"] * scales.damping))
+    rope.find("pin").set("id", pin_ids)
+    mount.append(rope)
     equality = ET.SubElement(root, "equality")
     for joint, value in zip(JOINTS[active_joints:], settings["home"][active_joints:]):
         ET.SubElement(equality, "joint", joint1=joint, polycoef=f"{value} 0 0 0 0",
@@ -92,22 +123,21 @@ def build_model(settings, scales, visual=False, active_joints=3, obstacles=()):
     tip_mass = settings.get("tip_mass", 0)
     if tip_mass:
         spec = mj.MjSpec.from_string(xml)
-        last_body = spec.body("rope_B_last")
-        last_body.add_geom(name="diagnostic_tip_load", type=mj.mjtGeom.mjGEOM_SPHERE,
-                           pos=spec.site("rope_S_last").pos, size=[0.003, 0, 0],
-                           mass=tip_mass, contype=0, conaffinity=0)
+        spec.body(f"rope_{links}").mass += tip_mass
         return spec.compile()
     return mj.MjModel.from_xml_string(xml)
 
 
 class RopeEnv:
-    def __init__(self, scales=RopeScales(), visual=False, *, settings_overrides=None, active_joints=3,
+    def __init__(self, scales=RopeScales(), visual=False, *, settings_overrides=None, active_joints=None,
                  obstacles=()):
         self.settings = config("env") | (settings_overrides or {})
+        if active_joints is None:
+            active_joints = config("train").get("active_joints", 5)
         self.scales = scales
         self.obstacles = tuple(obstacles)
         self.space = ActionSpace(active_joints)
-        self.model = build_model(self.settings, scales, visual, active_joints, obstacles)
+        self.model = build_model(self.settings, scales, visual, active_joints, self.obstacles)
         self.data = mj.MjData(self.model)
         self.robot = RobotController(self.model, self.settings["home"], active_joints)
         self.dt = self.settings["dt"]
@@ -115,14 +145,21 @@ class RopeEnv:
         self.substeps = round(self.period / self.dt)
         if not math.isclose(self.substeps * self.dt, self.period):
             raise ValueError("control period must be an integer multiple of the physics step")
-        self.body_ids = np.array([i for i in range(self.model.nbody)
-                                  if self.model.body(i).name.startswith("rope_B")])
-        if len(self.body_ids) != self.settings["links"]:
-            raise ValueError("unexpected cable body names or segment count")
-        self.tip_id = self.model.site("rope_S_last").id
+        self.flex_id = mj.mj_name2id(self.model, mj.mjtObj.mjOBJ_FLEX, "rope")
+        start = self.model.flex_vertadr[self.flex_id]
+        self.rope_vertnum = self.model.flex_vertnum[self.flex_id]
+        self.rope_vertices = slice(start, start + self.rope_vertnum)
+        self.tip_vertex = self.rope_vertices.stop - 1
+        pinned_count = len(str(self.settings.get("pin", "0 1")).split())
+        self.pinned_count = pinned_count
+        self.body_ids = self.model.flex_vertbodyid[start + pinned_count:self.rope_vertices.stop].copy()
         self.tcp_id = self.model.site("tcp").id
         self.ground_id = self.model.geom("ground").id
-        self.cable_geom = np.isin(self.model.geom_bodyid, self.body_ids)
+        self.wall_id = mj.mj_name2id(self.model, mj.mjtObj.mjOBJ_GEOM, "wall")
+        seg_len = self.settings["length"] / self.settings["links"]
+        self._drag_k = (0.5 * float(self.settings.get("air_density", 1.225))
+                        * float(self.settings.get("aero_cd", 0.0))
+                        * (2.0 * self.settings["radius"]) * seg_len)
         self.data.qpos[self.robot.qpos] = self.robot.home
         self.robot.command(self.data, self.robot.home[:active_joints])
         mj.mj_forward(self.model, self.data)
@@ -155,10 +192,37 @@ class RopeEnv:
         return self.get_observation()
 
     def get_observation(self):
-        tip = self.data.site_xpos[self.tip_id].copy()
-        return {"tip": tip, "rope": np.vstack((self.data.xpos[self.body_ids], tip)),
+        return {"tip": self.data.flexvert_xpos[self.tip_vertex].copy(),
+                "rope": self.data.flexvert_xpos[self.rope_vertices].copy(),
                 "tcp": self.data.site_xpos[self.tcp_id].copy(),
                 "joints": self.data.qpos[self.robot.qpos].copy()}
+
+    def _rope_contacts(self):
+        """Ground, scene/arm/wall, and self contacts, in rollout output order."""
+        first, second = (self.data.contact.flex == self.flex_id).T
+        mixed = first ^ second
+        ground = (self.data.contact.geom == self.ground_id).any(axis=1)
+        wall = (self.data.contact.geom == self.wall_id).any(axis=1) if self.wall_id >= 0 else False
+        return np.array([(mixed & ground).any(),
+                         (mixed & ~ground).any() or bool((wall & ~mixed).any()),
+                         (first & second).any()])
+
+    def _apply_cross_flow_drag(self):
+        if self._drag_k <= 0:
+            return
+        mj.mj_kinematics(self.model, self.data)
+        mj.mj_flex(self.model, self.data)
+        verts = self.data.flexvert_xpos[self.rope_vertices]
+        start = self.pinned_count
+        # Use centered tangent for interior vertices and backward tangent for the tip.
+        tang = np.empty((len(self.body_ids), 3))
+        if start < len(verts) - 1:
+            tang[:-1] = verts[start + 1:] - verts[start - 1:-2]
+        tang[-1] = verts[-1] - verts[-2]
+        tang /= np.maximum(np.linalg.norm(tang, axis=1, keepdims=True), 1e-9)
+        vel = self.data.cvel[self.body_ids, 3:]
+        v_perp = vel - (vel * tang).sum(axis=1, keepdims=True) * tang
+        self.data.xfrc_applied[self.body_ids, :3] = -self._drag_k * np.linalg.norm(v_perp, axis=1, keepdims=True) * v_perp
 
     def execute(self, action, on_frame=None, *, record_full=True, record_tcp=False, record_pose=False,
                 record_collision=True, record_rope=False, collision_substeps=False):
@@ -169,25 +233,24 @@ class RopeEnv:
             spline = self.space.plan(action)
         except ValueError as error:
             return dict(result, reason=str(error), executed=False)
-        duration = spline.x[-1]
+        duration = float(spline.x[-1])
         count = math.ceil((duration + self.settings["tail_seconds"]) / self.period)
         times = np.arange(count + 1) * self.period
         commands = spline(np.minimum(times, duration))
         tip = np.empty((count + 1, 3))
         joints = np.empty((count + 1, 6))
         if record_full or record_rope:
-            rope = np.empty((count + 1, len(self.body_ids) + 1, 3))
+            rope = np.empty((count + 1, self.rope_vertnum, 3))
         if record_full or record_tcp or record_pose:
             tcp = np.empty((count + 1, 3))
         if record_pose:
             orientation = np.empty((count + 1, 6))
 
         def record(tick):
-            tip[tick] = self.data.site_xpos[self.tip_id]
+            tip[tick] = self.data.flexvert_xpos[self.tip_vertex]
             joints[tick] = self.data.qpos[self.robot.qpos]
             if record_full or record_rope:
-                rope[tick, :-1] = self.data.xpos[self.body_ids]
-                rope[tick, -1] = tip[tick]
+                rope[tick] = self.data.flexvert_xpos[self.rope_vertices]
             if record_full or record_tcp or record_pose:
                 tcp[tick] = self.data.site_xpos[self.tcp_id]
             if record_pose:
@@ -197,29 +260,28 @@ class RopeEnv:
         if on_frame is not None:
             on_frame(self.data, 0)
         collision = np.zeros(3, dtype=bool)
-        def contacts():
-            if self.data.ncon:
-                pairs = self.data.contact.geom
-                first, second = self.cable_geom[pairs].T
-                mixed = first ^ second
-                ground = np.any(pairs == self.ground_id, axis=1)
-                collision[:] |= [np.any(mixed & ground), np.any(mixed & ~ground), np.any(first & second)]
-
-        if record_collision and collision_substeps:
-            contacts()
+        if record_collision and collision_substeps and self.data.ncon:
+            collision |= self._rope_contacts()
         for tick, desired in enumerate(commands[1:], start=1):
             self.robot.command(self.data, desired)
             if record_collision and collision_substeps:
                 for _ in range(self.substeps):
+                    if self._drag_k > 0:
+                        self._apply_cross_flow_drag()
                     mj.mj_step(self.model, self.data)
-                    contacts()
+                    if self.data.ncon:
+                        collision |= self._rope_contacts()
             else:
+                if self._drag_k > 0:
+                    self._apply_cross_flow_drag()
                 mj.mj_step(self.model, self.data, nstep=self.substeps)
             if self._abnormal() or not np.isfinite(self.data.qpos).all():
                 return dict(result, reason="MuJoCo numerical warning", executed=True)
-            if record_collision and not collision_substeps:
-                contacts()
+            if record_collision and not collision_substeps and self.data.ncon:
+                collision |= self._rope_contacts()
+            # mj_step integrates qpos after computing these Cartesian positions.
             mj.mj_kinematics(self.model, self.data)
+            mj.mj_flex(self.model, self.data)
             record(tick)
             if on_frame is not None:
                 on_frame(self.data, tick)

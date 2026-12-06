@@ -1,4 +1,5 @@
 .venv/
+.venv-mj4/
 .learnings/
 __pycache__/
 .pytest_cache/

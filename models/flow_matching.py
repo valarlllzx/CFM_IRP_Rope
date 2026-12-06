@@ -13,12 +13,7 @@ def mlp(*sizes):
 
 
 class TimeEmbedding(nn.Module):
-    """Fourier features of the flow time.
-
-    The legacy scalar embedding ``mlp(1, 32, 32)`` made the t -> 1 endpoint
-    under-resolved; the swing is sensitive enough that a 0.01 rad endpoint
-    jitter loses hits. Sinusoids give the field a well-conditioned time axis.
-    """
+    """Sinusoidal Fourier features of flow time s in [0, 1]."""
 
     def __init__(self, width=32, frequencies=8):
         super().__init__()
@@ -31,11 +26,7 @@ class TimeEmbedding(nn.Module):
 
 
 class AdaLNBlock(nn.Module):
-    """Residual block whose normalization is modulated by the condition.
-
-    Zero-initialized modulation gates make every block start as an identity,
-    which keeps the shared velocity field's initial behaviour stable.
-    """
+    """Residual block modulated by conditioning via adaLN-Zero."""
 
     def __init__(self, width):
         super().__init__()
@@ -51,22 +42,31 @@ class AdaLNBlock(nn.Module):
 
 
 class VelocityField(nn.Module):
-    def __init__(self, condition_dim, width, action_dim=12, blocks=3):
+    """Paper Fig. 2(a): Input -> SiLU -> conditioning u -> adaLN x 6 -> LN -> zero-init output."""
+
+    def __init__(self, condition_dim, width, action_dim=21, blocks=6, *,
+                 time_freqs=8, final_norm=True, zero_init_output=True):
         super().__init__()
         self.action_dim = action_dim
-        self.time = TimeEmbedding(32)
-        self.condition = mlp(condition_dim + 32, width, width)
+        self.register_buffer("time_frequencies",
+                             torch.pi * 2 ** torch.arange(time_freqs, dtype=torch.float32))
+        self.condition = mlp(condition_dim + 2 * time_freqs, width, width)
         self.state = nn.Linear(action_dim, width)
         self.residual = nn.ModuleList(AdaLNBlock(width) for _ in range(blocks))
+        self.final_norm = nn.LayerNorm(width) if final_norm else nn.Identity()
         self.output = nn.Linear(width, action_dim)
+        if zero_init_output:
+            nn.init.zeros_(self.output.weight)
+            nn.init.zeros_(self.output.bias)
 
     def forward(self, action, time, condition):
-        embedding = self.time(time)
-        context = self.condition(torch.cat((condition, embedding), dim=-1))
+        angle = time * self.time_frequencies
+        time_emb = torch.cat((angle.sin(), angle.cos()), dim=-1)
+        context = self.condition(torch.cat((condition, time_emb), dim=-1))
         hidden = self.state(action)
         for block in self.residual:
             hidden = block(hidden, context)
-        return self.output(hidden)
+        return self.output(self.final_norm(hidden))
 
 
 class ConditionalFlow(nn.Module):

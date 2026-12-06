@@ -10,14 +10,14 @@ import torch
 from torch.utils.tensorboard import SummaryWriter
 
 from datasets.dataset import Normalizer, load_rows
-from envs.config import config
+from envs.config import DATA_DIR, config
 from models.initial_cfm import InitialCFM
 
 
 def parser():
     defaults = config("train")["initial_cfm"]
     cli = argparse.ArgumentParser()
-    cli.add_argument("--dataset", type=Path, default=Path("data/initial/dense_trace.h5"))
+    cli.add_argument("--dataset", type=Path, default=DATA_DIR / "initial/dense_trace.h5")
     cli.add_argument("--out", type=Path, required=True)
     cli.add_argument("--epochs", type=int, default=defaults["epochs"])
     cli.add_argument("--batch-size", type=int, default=defaults["batch_size"])
@@ -60,16 +60,18 @@ def train(args):
     train_rows = load_rows(args.dataset, "train", fields, args.limit, args.seed)
     valid_rows = load_rows(args.dataset, "val", fields, 8192, args.seed)
     action_dim = train_rows["action"].shape[1]
-    if valid_rows["action"].shape[1] != action_dim:
-        raise ValueError("training and validation action widths differ")
+    goal_dim = train_rows["goal"].shape[1]
+    if valid_rows["action"].shape[1] != action_dim or valid_rows["goal"].shape[1] != goal_dim:
+        raise ValueError("training and validation action/goal widths differ")
     if not 0 <= args.ema_decay < 1:
         raise ValueError("EMA decay must be in [0, 1)")
-    flow = dict(blocks=args.blocks, goal_bands=args.goal_bands, solver=args.solver,
-                time_logit_mean=args.time_logit_mean, condition_dropout=args.condition_dropout,
-                guidance=args.guidance, temperature=args.temperature)
+    flow = dict(blocks=args.blocks, goal_dim=goal_dim, goal_bands=args.goal_bands,
+                solver=args.solver, time_logit_mean=args.time_logit_mean,
+                condition_dropout=args.condition_dropout, guidance=args.guidance,
+                temperature=args.temperature)
     model = InitialCFM(args.width, action_dim, args.obstacle_dim, **flow)
     averaged = deepcopy(model).eval().requires_grad_(False) if args.ema_decay else model
-    goal_scale = config("train")["initial_cfm"]["goal_scale_m"]
+    goal_scale = None if goal_dim == 5 else config("train")["initial_cfm"]["goal_scale_m"]
     normalizer = Normalizer.fit(train_rows, goal_scale=goal_scale)
     training = normalizer.encode(train_rows)
     validation = normalizer.encode(valid_rows)
@@ -111,8 +113,9 @@ def train(args):
             writer.add_scalar("loss/validation", val_loss, epoch)
             if val_loss < best or epoch in args.save_epochs:
                 bundle = {"kind": "initial", "width": args.width, "action_dim": action_dim,
-                          "obstacle_dim": args.obstacle_dim, "seed": args.seed, "epoch": epoch,
-                          "validation": val_loss, "weights": averaged.state_dict(), "normalizer": normalizer.stats,
+                          "goal_dim": goal_dim, "obstacle_dim": args.obstacle_dim,
+                          "seed": args.seed, "epoch": epoch, "validation": val_loss,
+                          "weights": averaged.state_dict(), "normalizer": normalizer.stats,
                           "flow": flow, "goal_scale_m": goal_scale, "ema_decay": args.ema_decay}
                 if epoch in args.save_epochs:
                     torch.save(bundle, args.out / f"epoch{epoch:03}.pt")

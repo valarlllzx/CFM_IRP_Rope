@@ -1,10 +1,8 @@
-<composite prefix="rope_" type="cable" curve="s" count="21 1 1" size="0.6" initial="none">
-  <plugin plugin="mujoco.elasticity.cable">
-    <config key="twist" value="200000"/>
-    <config key="bend" value="150000"/>
-  </plugin>
-  <joint kind="main" damping="0.00015" armature="0.00001"/>
-  <geom type="capsule" size="0.004" mass="0.00125" rgba="1 0.48 0.14 1"
-        contype="1" conaffinity="1" friction="0.45 0.005 0.0001"
-        solref="0.012 1" group="1"/>
-</composite>
+<flexcomp name="rope" type="grid" dim="1" group="1" rgba="1 0.48 0.14 1">
+  <!-- Direct stiffness and damping limit stretch during ground impact. -->
+  <edge equality="true" solref="-250000 -500" solimp="0.999 0.9999 0.001"/>
+  <elasticity/>
+  <contact condim="3" selfcollide="auto" contype="1" conaffinity="1"
+           friction="0.45 0.005 0.0001" solref="0.012 1"/>
+  <pin id="0 1"/>
+</flexcomp>

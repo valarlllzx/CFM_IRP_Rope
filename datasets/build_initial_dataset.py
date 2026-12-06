@@ -12,7 +12,7 @@ mines better labels instead:
    ``J = d_min + lambda_accel * accel_norm + lambda_clearance * clearance``
    rather than raw distance alone, which favours smooth swings with margin.
 3. **Margin + diversity** — keep only actions with ``d_min <= margin`` (tighter
-   than the 3 cm hit threshold) and enforce a minimum action separation so
+   than the hit threshold) and enforce a minimum action separation so
    left-swing / right-swing modes both survive.
 4. **Repeat** — each accepted label is a *new* action, so the dataset has far
    more than the handful of library trajectories per goal.
@@ -31,7 +31,7 @@ import numpy as np
 
 from datasets.build_workspace import RolloutIndex, region_mask
 from datasets.trace_quality import execute_trace, quality
-from envs.config import config
+from envs.config import DATA_DIR, config
 from envs.rope_env import RopeEnv, RopeScales
 from envs.trajectory import lift_action, measure
 
@@ -45,7 +45,7 @@ def trajectory_cost(result, goal, margin, settings):
     """d_min plus smoothness and clearance penalties (metres)."""
     score = measure(result, goal, settings["threshold"])
     distance = score["distance_m"]
-    # Acceleration proxy: max finite-difference speed along the recorded tip.
+    # Smoothness proxy: max finite-difference speed along the recorded tip.
     tip = result["tip_trajectory"]
     period = float(result["times"][1] - result["times"][0])
     speed = np.linalg.norm(np.diff(tip, axis=0), axis=-1) / period
@@ -63,7 +63,7 @@ def mine(job):
     home = config("env")["home"]
     margin = settings["label_margin"]
     rng = np.random.default_rng(seed)
-    accepted, executions, proxy_rows = [], 0, []
+    accepted, executions, archive_rows = [], 0, []
     center = np.asarray(goal, dtype=float)
     for start in range(settings["starts_per_goal"]):
         # --- warm start: nearest library actions become the initial population
@@ -92,7 +92,7 @@ def mine(job):
             if not result["valid"]:
                 return None
             metrics, reason = quality(result, env.space, settings)
-            proxy_rows.append((goal, action, result["tip64"], metrics))
+            archive_rows.append((goal, action, result["tip64"], metrics))
             if reason:
                 return None
             return trajectory_cost(result, goal, margin, settings)
@@ -134,7 +134,7 @@ def mine(job):
                 accepted.append(action)
     if not accepted and settings.get("fallback_labels", True):
         # A goal with no high-margin solution still needs supervision: accept
-        # the best library actions within the 3 cm hit threshold, flagged by
+        # the best library actions within the hit threshold, flagged by
         # using the looser bound. High-margin labels always take precedence.
         for action in _library_actions(name, center, settings):
             action = lift_action(action, active_joints, home)
@@ -145,11 +145,11 @@ def mine(job):
             if not result["valid"]:
                 continue
             metrics, reason = quality(result, env.space, settings)
-            proxy_rows.append((goal, action, result["tip64"], metrics))
+            archive_rows.append((goal, action, result["tip64"], metrics))
             _, distance = trajectory_cost(result, goal, margin, settings)
             if not reason and distance <= settings["threshold"]:
                 accepted.append(np.asarray(action, dtype=float))
-    return name, goal, accepted, executions, proxy_rows
+    return name, goal, accepted, executions, archive_rows
 
 
 _LIBRARY = {}
@@ -158,7 +158,7 @@ _LIBRARY = {}
 def _library_actions(name, goal, settings):
     """Nearest existing library actions for a goal (warm start)."""
     if name not in _LIBRARY:
-        with h5py.File("data/raw/train.h5") as file:
+        with h5py.File(DATA_DIR / "raw/train.h5") as file:
             group = file[name] if name in file else file["A"]
             index = RolloutIndex(group, settings, file.attrs["control_dt"])
             _LIBRARY[name] = (index, group["action"][:])
@@ -185,7 +185,7 @@ def goals_for(split, count, seed):
     """
     if split == "train":
         return _train_region_goals(count, seed)
-    with np.load("data/workspace_val.npz") as workspace:
+    with np.load(DATA_DIR / "workspace_val.npz") as workspace:
         return workspace["goals"][:count]
 
 
@@ -194,7 +194,7 @@ def _train_region_goals(count, seed):
     settings = config("dataset")
     rng = np.random.default_rng(seed)
     picked = []
-    with h5py.File("data/raw/train.h5") as file:
+    with h5py.File(DATA_DIR / "raw/train.h5") as file:
         for name in ("A",):
             index = RolloutIndex(file[name], settings, file.attrs["control_dt"])
             ids, frames = np.nonzero(index.dynamic)
@@ -209,16 +209,16 @@ def _train_region_goals(count, seed):
     raise ValueError(f"only {len(picked)} spatially distinct training goals available")
 
 
-def build(out, splits, per_split, workers, active_joints, physics=None, proxy_out=None, overrides=None):
-    """Mine labels and, in the same pass, the forward-selector training rows."""
+def build(out, splits, per_split, workers, active_joints, physics=None, archive_out=None, overrides=None):
+    """Mine labels and, in the same pass, archive every executed swing for TRACE relabelling."""
     settings = config("dataset") | config("train")["label_mining"] | (overrides or {})
     temporary = out.with_suffix(".partial.h5")
-    proxy_temporary = proxy_out.with_suffix(".partial.h5") if proxy_out else None
+    archive_temporary = archive_out.with_suffix(".partial.h5") if archive_out else None
     counts = Counter()
     out.parent.mkdir(parents=True, exist_ok=True)
-    if proxy_out:
-        proxy_out.parent.mkdir(parents=True, exist_ok=True)
-    proxy_file = h5py.File(proxy_temporary, "w") if proxy_out else None
+    if archive_out:
+        archive_out.parent.mkdir(parents=True, exist_ok=True)
+    archive_file = h5py.File(archive_temporary, "w") if archive_out else None
     try:
         with h5py.File(temporary, "w") as target:
             target.attrs.update({key: value for key, value in settings.items()
@@ -233,13 +233,13 @@ def build(out, splits, per_split, workers, active_joints, physics=None, proxy_ou
                 buckets = {name: ([], [], []) for name in names}
                 rows = {name: ([], [], [], []) for name in names}
                 with ProcessPoolExecutor(max_workers=workers) as pool:
-                    for name, goal, accepted, executions, proxy_rows in pool.map(mine, jobs, chunksize=1):
+                    for name, goal, accepted, executions, archive_rows in pool.map(mine, jobs, chunksize=1):
                         for action in accepted:
                             buckets[name][0].append(goal)
                             buckets[name][1].append(action)
                             buckets[name][2].append(executions)
                         counts[split] += len(accepted)
-                        for row_goal, row_action, row_tip, metrics in proxy_rows:
+                        for row_goal, row_action, row_tip, metrics in archive_rows:
                             rows[name][0].append(row_goal)
                             rows[name][1].append(row_action)
                             rows[name][2].append(row_tip)
@@ -250,10 +250,10 @@ def build(out, splits, per_split, workers, active_joints, physics=None, proxy_ou
                                          compression="lzf")
                     group.create_dataset("action", data=np.asarray(actions_out, dtype=np.float32).reshape(
                         -1, 3 * (active_joints + 1)), compression="lzf")
-                if proxy_file is not None:
-                    proxy_fold = proxy_file.create_group(split)
+                if archive_file is not None:
+                    archive_fold = archive_file.create_group(split)
                     for name, (goal_rows, action_rows, tip_rows, metrics) in rows.items():
-                        group = proxy_fold.create_group(name)
+                        group = archive_fold.create_group(name)
                         group.create_dataset("goal", data=np.asarray(goal_rows, dtype=np.float32).reshape(-1, 3),
                                              compression="lzf")
                         group.create_dataset("action", data=np.asarray(action_rows, dtype=np.float32).reshape(
@@ -266,21 +266,21 @@ def build(out, splits, per_split, workers, active_joints, physics=None, proxy_ou
                                      else np.asarray(values, dtype=np.float32))
                             group.create_dataset(key, data=array, compression="lzf")
                 print(f"mined {split}: {sum(len(v[1]) for v in buckets.values())} labels, "
-                      f"{sum(len(v[0]) for v in rows.values())} selector rows", flush=True)
+                      f"{sum(len(v[0]) for v in rows.values())} archived swings", flush=True)
         temporary.replace(out)
-        if proxy_file is not None:
-            proxy_file.close()
-            proxy_file = None
-            proxy_temporary.replace(proxy_out)
+        if archive_file is not None:
+            archive_file.close()
+            archive_file = None
+            archive_temporary.replace(archive_out)
         print(f"wrote {out}: {dict(counts)}", flush=True)
     finally:
-        if proxy_file is not None:
-            proxy_file.close()
+        if archive_file is not None:
+            archive_file.close()
 
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--out", type=Path, default=Path("data/initial/mined.h5"))
+    parser.add_argument("--out", type=Path, default=DATA_DIR / "initial/mined.h5")
     parser.add_argument("--splits", nargs="+", choices=("train", "val"), default=["train", "val"])
     parser.add_argument("--goals", type=int, nargs="+", default=[60, 15],
                         help="goal count per split (same order as --splits)")
@@ -288,8 +288,8 @@ def main():
     parser.add_argument("--active-joints", type=int, choices=(3, 5),
                         default=config("train").get("active_joints", 3))
     parser.add_argument("--physics", nargs="+", help="configuration groups (default: all training physics)")
-    parser.add_argument("--proxy-out", type=Path,
-                        help="also write every executed rollout as selector rows (goal/action/tip64)")
+    parser.add_argument("--archive-out", type=Path,
+                        help="also archive every executed swing (goal/action/tip64/quality) for TRACE relabelling")
     parser.add_argument("--starts-per-goal", type=int,
                         help="override label_mining.starts_per_goal (more starts = more labels per goal)")
     parser.add_argument("--label-margin", type=float, help="override label_mining.label_margin (metres)")
@@ -302,7 +302,7 @@ def main():
     if args.label_margin is not None:
         overrides["label_margin"] = args.label_margin
     build(args.out, args.splits, args.goals, args.workers, args.active_joints, args.physics,
-          args.proxy_out, overrides)
+          args.archive_out, overrides)
 
 
 if __name__ == "__main__":

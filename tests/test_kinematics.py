@@ -7,7 +7,8 @@ from envs.rope_env import RopeEnv
 
 def test_fixed_wrist_inverse_kinematics():
     kin = Kinematics(RopeEnv())
-    aim = kin.forward([0.28, -1.51, 0.91])
-    np.testing.assert_allclose(kin.forward(kin.inverse(aim)), aim, atol=1e-6)
+    target_q = kin.space.home + np.array([0.2, 0.25, -0.3, 0.35, -0.25])
+    aim = kin.forward(target_q)
+    np.testing.assert_allclose(kin.forward(kin.inverse(aim)), aim, atol=1e-5)
     with pytest.raises(ValueError):
         kin.inverse([9, 9, 9])

@@ -1,4 +1,4 @@
-"""Loaded Part 1 policy and Part 2 dynamics scorer."""
+"""Loaded Part 1 policy."""
 
 from dataclasses import dataclass
 from pathlib import Path
@@ -7,13 +7,12 @@ import numpy as np
 import torch
 
 from datasets.dataset import Normalizer
-from models.delta_dynamics import NOMINAL_LENGTH, DeltaDynamics, dynamics_cost
 from models.initial_cfm import InitialCFM
 
 
 @dataclass
 class Policy:
-    """Sampling wrapper for a global Initial CFM (Part 1)."""
+    """Sampling wrapper for a global Initial CFM."""
 
     model: torch.nn.Module
     normalizer: Normalizer
@@ -28,30 +27,14 @@ class Policy:
         return self.normalizer.decode_action(sample).numpy()
 
 
-@dataclass
-class DynamicsScorer:
-    """Delta dynamics with the action limits needed to normalize a candidate."""
-
-    model: torch.nn.Module
-    limits: np.ndarray
-    length: float = NOMINAL_LENGTH
-
-    @classmethod
-    def load(cls, path, limits):
-        checkpoint = torch.load(path, map_location="cpu", weights_only=True)
-        model = DeltaDynamics(checkpoint.get("action_dim", 18), checkpoint.get("width", 256),
-                              checkpoint.get("length", NOMINAL_LENGTH))
-        model.load_state_dict(checkpoint["weights"])
-        return cls(model.eval(), np.asarray(limits, dtype=float), checkpoint.get("length", NOMINAL_LENGTH))
-
-    def cost(self, moves, goal, anchor_action, anchor_tip):
-        return dynamics_cost(self.model, anchor_action, anchor_tip, moves, self.limits, goal)
-
-
 def load_policy(path: Path):
     checkpoint = torch.load(path, map_location="cpu", weights_only=True)
-    options = checkpoint.get("flow", dict(blocks=3, goal_bands=0, solver="euler", time_logit_mean=None))
-    model = InitialCFM(checkpoint["width"], checkpoint.get("action_dim", 12),
+    options = dict(checkpoint.get("flow", dict(
+        blocks=6, goal_dim=checkpoint.get("goal_dim", 5), goal_bands=0,
+        solver="euler", time_logit_mean=None)))
+    if "goal_dim" not in options:
+        options["goal_dim"] = checkpoint.get("goal_dim", checkpoint["normalizer"]["goal"][0].shape[0])
+    model = InitialCFM(checkpoint["width"], checkpoint.get("action_dim", 21),
                        checkpoint.get("obstacle_dim", 0), **options)
     model.load_state_dict(checkpoint["weights"])
     return Policy(model.eval(), Normalizer(checkpoint["normalizer"]), "initial")
