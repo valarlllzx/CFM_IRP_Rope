@@ -30,6 +30,8 @@ def main():
     parser.add_argument("--seed", type=int, default=defaults["seeds"][0])
     parser.add_argument("--obstacle-slots", type=int, default=defaults["obstacle_slots"])
     parser.add_argument("--obstacle-embed-dim", type=int, default=defaults["obstacle_embed_dim"])
+    parser.add_argument("--obstacle-dropout", type=float, default=defaults.get("obstacle_dropout", 0.15),
+                        help="fraction of samples whose obstacle slots are zeroed during training")
     parser.add_argument("--limit", type=int)
     parser.add_argument("--save-epochs", type=int, nargs="+", default=[])
     parser.add_argument("--warmup-epochs", type=int, default=2)
@@ -44,6 +46,7 @@ def main():
         seed=args.seed, limit=args.limit, obstacle_dim=defaults["obstacle_dim"],
         obstacle_mode="set", obstacle_slots=args.obstacle_slots,
         obstacle_embed_dim=args.obstacle_embed_dim, save_epochs=args.save_epochs,
+        obstacle_dropout=args.obstacle_dropout,
         optimizer="adamw", weight_decay=1e-5, warmup_epochs=args.warmup_epochs,
     ))
 

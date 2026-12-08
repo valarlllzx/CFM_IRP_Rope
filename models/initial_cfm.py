@@ -58,12 +58,14 @@ class InitialCFM(ConditionalFlow):
     def __init__(self, width=512, action_dim=21, obstacle_dim=0, *, blocks=6, goal_dim=5,
                  goal_bands=0, solver="euler", time_logit_mean=None, condition_dropout=0.0,
                  guidance=1.0, temperature=1.0, obstacle_mode="flat", obstacle_slots=0,
-                 obstacle_embed_dim=64):
+                 obstacle_embed_dim=64, obstacle_dropout=0.0):
         super().__init__()
         if blocks < 1 or goal_bands < 0 or goal_dim < 3 or solver not in ("heun", "euler"):
             raise ValueError("invalid CFM depth, goal dim, Fourier bands or solver")
         if not 0 <= condition_dropout < 1 or (guidance != 1 and not condition_dropout):
             raise ValueError("guided sampling requires training with conditional dropout")
+        if not 0 <= obstacle_dropout < 1:
+            raise ValueError("obstacle_dropout must be in [0, 1)")
         if temperature <= 0:
             raise ValueError("sampling temperature must be positive")
         if obstacle_mode not in ("flat", "set"):
@@ -85,6 +87,7 @@ class InitialCFM(ConditionalFlow):
         self.obstacle_mode = obstacle_mode
         self.obstacle_slots = obstacle_slots
         self.obstacle_embed_dim = obstacle_embed_dim
+        self.obstacle_dropout = obstacle_dropout
         if goal_bands:
             self.goal = FourierGoal(width, goal_bands, goal_dim=goal_dim)
             condition = width
@@ -118,3 +121,22 @@ class InitialCFM(ConditionalFlow):
                     )
             parts.append(self.obstacle(obstacle))
         return parts[0] if len(parts) == 1 else torch.cat(parts, dim=-1)
+
+    def _drop_obstacle(self, obstacle, generator):
+        """Zero the whole obstacle set for a random per-sample fraction of the batch."""
+        keep = torch.rand((len(obstacle), 1, 1), device=obstacle.device,
+                          generator=generator) >= self.obstacle_dropout
+        return obstacle * keep.to(obstacle.dtype)
+
+    def loss(self, batch, generator):
+        """Flow-matching loss with optional obstacle-only condition dropout.
+
+        ``obstacle_dropout`` zeroes the obstacle slots for a random fraction of the
+        batch while keeping the goal intact. This forces the velocity field to rely
+        on obstacle geometry when it is present instead of ignoring it, without
+        destroying goal conditioning the way whole-condition dropout would.
+        """
+        if self.training and self.obstacle_dropout and self.obstacle_dim and "obstacle" in batch:
+            batch = dict(batch)
+            batch["obstacle"] = self._drop_obstacle(batch["obstacle"], generator)
+        return super().loss(batch, generator)

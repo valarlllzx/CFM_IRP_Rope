@@ -100,7 +100,8 @@ def train(args):
                 solver=args.solver, time_logit_mean=args.time_logit_mean,
                 condition_dropout=args.condition_dropout, guidance=args.guidance,
                 temperature=args.temperature, obstacle_mode=obstacle_mode,
-                obstacle_slots=obstacle_slots, obstacle_embed_dim=obstacle_embed_dim)
+                obstacle_slots=obstacle_slots, obstacle_embed_dim=obstacle_embed_dim,
+                obstacle_dropout=getattr(args, "obstacle_dropout", 0.0))
     model = InitialCFM(args.width, action_dim, obstacle_dim, **flow)
     averaged = deepcopy(model).eval().requires_grad_(False) if args.ema_decay else model
     goal_scale = None if goal_dim == 5 else config("train")["initial_cfm"]["goal_scale_m"]

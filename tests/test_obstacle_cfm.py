@@ -372,3 +372,53 @@ def test_evaluate_obstacles_oracle_smoke(tmp_path):
     summary = summarize_results([rec_named, rec_clear], threshold=0.05)
     assert summary["count"] == 2
     assert summary["executions"] == 2
+
+
+def test_obstacle_dropout_zeroes_slots_but_keeps_goal():
+    torch.manual_seed(5)
+    obs = _make_slot_batch().repeat(16, 1, 1)  # 48 rows so the mask is mixed
+    goal = torch.tensor([
+        [0.0, 2.0, 1.5, 1.0, 0.0],
+        [-0.08, 2.25, 1.32, 0.0, 1.0],
+        [0.0, 2.1, 1.54, 0.0, 1.0],
+    ], dtype=torch.float32).repeat(16, 1)
+    action = torch.zeros((48, 21), dtype=torch.float32)
+    model = InitialCFM(width=32, action_dim=21, obstacle_dim=11, goal_dim=5,
+                       obstacle_mode="set", obstacle_slots=4, obstacle_embed_dim=16,
+                       obstacle_dropout=0.5).train()
+    batch = {"goal": goal, "obstacle": obs, "action": action}
+
+    # The dropout mask is whole-row: dropped rows lose every slot, kept rows are untouched.
+    keep = (torch.rand((48, 1, 1), generator=torch.Generator().manual_seed(11)) >= 0.5)
+    masked = model._drop_obstacle(obs, torch.Generator().manual_seed(11))
+    assert keep.any() and not keep.all()
+    torch.testing.assert_close(masked, obs * keep.float())
+
+    # loss() uses exactly that masked batch: reproduce it by applying the mask first,
+    # then advancing the same generator to the noise draw in eval mode (no dropout).
+    model.train()
+    loss_train = model.loss(batch, torch.Generator().manual_seed(11)).detach()
+    g = torch.Generator().manual_seed(11)
+    masked = model._drop_obstacle(obs, g)
+    model.eval()
+    with torch.no_grad():
+        loss_ref = model.loss(dict(batch, obstacle=masked), g).detach()
+    torch.testing.assert_close(loss_train, loss_ref)
+
+    # Without dropout the slots still change the loss, so the dropout is not a no-op.
+    # The zero-initialised output head makes the untrained loss condition-independent,
+    # so take a few optimizer steps first.
+    model.obstacle_dropout = 0.0
+    model.train()
+    opt = torch.optim.AdamW(model.parameters(), lr=3e-3)
+    rng = torch.Generator().manual_seed(17)
+    for _ in range(20):
+        opt.zero_grad()
+        model.loss(batch, rng).backward()
+        opt.step()
+    model.eval()
+    with torch.no_grad():
+        full = model.loss(batch, torch.Generator().manual_seed(3)).detach()
+        zero = model.loss(dict(batch, obstacle=torch.zeros_like(obs)),
+                          torch.Generator().manual_seed(3)).detach()
+    assert not torch.isclose(full, zero)
