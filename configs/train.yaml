@@ -39,14 +39,15 @@ initial_cfm:
 
 # TRACE Algorithm 1 data generation (Paper IV-B1)
 trace:
-  num_targets: 400
+  seed_rollouts: 1400
+  num_targets: 240
   val_targets: 100
   test_targets: 100
   passes: 2
-  cem_population: 16
+  cem_population: 12
   cem_generations: 3
   cem_elite_frac: 0.25
-  warm_noise_scale: 0.12
+  warm_noise_scale: 0.08
   refine_neighbors: 2
-  hindsight_stride: 2
-  hindsight_max_per_swing: 32
+  hindsight_stride: 1
+  hindsight_max_per_swing: 60

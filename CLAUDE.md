@@ -67,7 +67,7 @@ See `README.md` for raw collection and label mining before training. `scripts.ev
 
 - **Units are SI**: m, s, rad, kg. Physics `dt=0.002`, control `0.01` (must divide evenly; enforced). Threshold is `dataset.threshold = 0.05`; the spatial-split boundary margin is the separate `dataset.split_margin = 0.015`.
 - **`active_joints` is 3 or 5 only.** All six joints exist in `joint_trajectory`; inactive ones are locked at `home`. Raw rollouts are 12-D, so the default is 3 joints.
-- Physics tuples `(mass, bend, twist, damping)` scale the rope mass, Young's modulus, shear modulus and elastic damping. Train: A, T1–T8. Test: A–E. The `tip_mass` and `length` settings define loaded and shortened conditions.
+- Physics tuples `(mass, bend, damping)` scale rope mass, bending stiffness, and hinge damping. Training uses A and T1–T8. Testing uses A–E. The `tip_mass` and `length` settings define loaded and shortened conditions.
 - **Spatial splits are hash-based** (`region_mask`: region hash % 100 → train < 65, val 65–79, test ≥ 80). Don't change splitting without re-running `scripts.audit_data`.
 - **Raw rollouts are variable length**: NaN-padded, with `frames` (int16) marking the valid prefix. Read a 1-D h5py dataset into a NumPy array before adding an axis — h5py rejects new axes in slices.
 - **Atomic writes**: writers stage to `*.partial.h5` / `*.tmp` then `Path.replace`. Treat anything matching `*.partial.*` as scratch.

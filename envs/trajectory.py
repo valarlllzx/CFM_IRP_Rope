@@ -47,6 +47,7 @@ class ActionSpace:
         self.duration = np.array(settings["duration"], dtype=float)
         self.minimum = np.r_[np.tile(self.lower, self.waypoints), [self.duration[0]]]
         self.maximum = np.r_[np.tile(self.upper, self.waypoints), [self.duration[1]]]
+        self.whip_seeds = np.asarray(settings.get("whip_seeds", []), dtype=float)
 
     def plan(self, action, *, adjust_duration=True):
         action = np.asarray(action, dtype=float)
@@ -82,42 +83,55 @@ class ActionSpace:
         return spline
 
     def sample(self, rng):
-        """Sample diverse kinetic-chain whip swings across swing planes and directions."""
+        """Sample reference cast variations and broader exploratory swings."""
         while True:
-            pan_mid = rng.uniform(-2.50, -0.64)
-            pan_delta = rng.uniform(-0.75, 0.75)
-            pan_seq = np.clip(
-                [pan_mid - 0.5 * pan_delta, pan_mid - 0.1 * pan_delta,
-                 pan_mid + 0.4 * pan_delta, pan_mid + 0.3 * pan_delta],
-                self.lower[0], self.upper[0],
-            )
-            sl_wind = rng.uniform(-2.15, -1.75)
-            sl_strike = rng.uniform(-1.55, -0.95)
-            el_wind = rng.uniform(0.95, 1.75)
-            el_strike = rng.uniform(-0.20, 0.85)
-            w1_wind = rng.uniform(-3.15, -2.40)
-            w1_strike = rng.uniform(-1.90, -0.65)
-            points = np.column_stack([
-                pan_seq,
-                [sl_wind, 0.55 * sl_wind + 0.45 * sl_strike, sl_strike, 0.85 * sl_strike + 0.15 * sl_wind],
-                [el_wind, 0.55 * el_wind + 0.45 * el_strike, el_strike, 0.80 * el_strike + 0.20 * el_wind],
-                [w1_wind, 0.55 * w1_wind + 0.45 * w1_strike, w1_strike, 0.80 * w1_strike + 0.20 * w1_wind],
-            ])
-            if self.active_joints == 5:
-                w2_wind = rng.uniform(0.60, 2.50)
-                w2_sweep = rng.uniform(-0.90, 0.90)
-                w2_seq = np.clip(
-                    [w2_wind, w2_wind + 0.45 * w2_sweep, w2_wind + w2_sweep, w2_wind + 0.85 * w2_sweep],
-                    self.lower[4], self.upper[4],
-                )
-                points = np.column_stack([points, w2_seq])
-            duration = rng.uniform(1.2, 2.4)
+            if self.active_joints == 5 and len(self.whip_seeds) and rng.random() < 0.75:
+                seed = self.whip_seeds[rng.integers(len(self.whip_seeds))]
+                points = seed[:-1].reshape(self.waypoints, self.active_joints).copy()
+                # Shift the swing plane and perturb joints while preserving the phase order.
+                points[:, 0] += rng.uniform(-0.35, 0.35)
+                points += rng.normal(size=points.shape) * [0.07, 0.05, 0.08, 0.09, 0.10]
+                duration = np.clip(seed[-1] + rng.uniform(-0.20, 0.08), *self.duration)
+            else:
+                points = self._exploratory_waypoints(rng)
+                duration = rng.uniform(1.2, 2.4)
             action = np.r_[points.ravel(), duration]
             try:
                 spline = self.plan(action)
                 return np.r_[points.ravel(), float(spline.x[-1])]
             except ValueError:
                 continue
+
+    def _exploratory_waypoints(self, rng):
+        pan_mid = rng.uniform(-2.50, -0.64)
+        pan_delta = rng.uniform(-0.75, 0.75)
+        pan_seq = np.clip(
+            [pan_mid - 0.5 * pan_delta, pan_mid - 0.1 * pan_delta,
+             pan_mid + 0.4 * pan_delta, pan_mid + 0.3 * pan_delta],
+            self.lower[0], self.upper[0],
+        )
+        sl_wind = rng.uniform(-2.15, -1.75)
+        sl_strike = rng.uniform(-1.55, -0.75)
+        el_wind = rng.uniform(0.95, 1.75)
+        el_strike = rng.uniform(-0.35, 1.15)
+        columns = [
+            pan_seq,
+            [sl_wind, 0.55 * sl_wind + 0.45 * sl_strike, sl_strike, 0.85 * sl_strike + 0.15 * sl_wind],
+            [el_wind, 0.55 * el_wind + 0.45 * el_strike, el_strike, 0.80 * el_strike + 0.20 * el_wind],
+        ]
+        if self.active_joints == 5:
+            w1_wind = rng.uniform(-3.15, -2.40)
+            w1_strike = rng.uniform(-2.10, -0.35)
+            columns.append([
+                w1_wind, 0.55 * w1_wind + 0.45 * w1_strike, w1_strike, 0.80 * w1_strike + 0.20 * w1_wind,
+            ])
+            w2_wind = rng.uniform(0.60, 2.50)
+            w2_sweep = rng.uniform(-0.90, 0.90)
+            columns.append(np.clip(
+                [w2_wind, w2_wind + 0.45 * w2_sweep, w2_wind + w2_sweep, w2_wind + 0.85 * w2_sweep],
+                self.lower[4], self.upper[4],
+            ))
+        return np.column_stack(columns)
 
 
 def resample(times, points, count=64):

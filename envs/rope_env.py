@@ -9,23 +9,18 @@ import numpy as np
 from scipy.spatial.transform import Rotation
 
 from envs.config import ROOT, config
+from envs.flex_rope import BAD_WARNINGS, add_rope_chain, apply_cross_flow_drag, drag_coefficient
+from envs.obstacles import ObstacleSpec
 from envs.robot_controller import JOINTS, RobotController
 from envs.trajectory import ActionSpace, resample
 
 
-BAD_WARNINGS = np.array([int(warning) for warning in (
-    mj.mjtWarning.mjWARN_BADQPOS, mj.mjtWarning.mjWARN_BADQVEL,
-    mj.mjtWarning.mjWARN_BADQACC, mj.mjtWarning.mjWARN_BADCTRL,
-    mj.mjtWarning.mjWARN_CONTACTFULL, mj.mjtWarning.mjWARN_CNSTRFULL)])
-
-
 @dataclass(frozen=True)
 class RopeScales:
-    """Multipliers for rope mass, Young's modulus (bend), shear (twist), and damping."""
+    """Scale rope mass, bending stiffness, and hinge damping."""
 
     mass: float = 1
     bend: float = 1
-    twist: float = 1
     damping: float = 1
 
 
@@ -55,11 +50,10 @@ def build_model(settings, scales, visual=False, active_joints=5, obstacles=()):
         ET.SubElement(root.find("worldbody"), "geom", name="pedestal", type="cylinder",
                       size=f"0.105 {height}", pos=f"0 0 {height}",
                       rgba="0.29 0.33 0.38 1", contype="0", conaffinity="0")
-    # Part 1 reserves obstacle slots. Each entry is (radius, position) in metres.
-    for index, (radius, position) in enumerate(obstacles):
-        ET.SubElement(root.find("worldbody"), "geom", name=f"obstacle_{index}", type="sphere",
-                      size=f"{radius}", pos=_values(position), rgba="0.85 0.45 0.20 1",
-                      contype="1", conaffinity="1")
+    # Part 1 / obstacle scenes: support legacy (radius, pos) tuples and ObstacleSpec/dict entries.
+    for index, obstacle in enumerate(obstacles):
+        spec = ObstacleSpec.from_entry(obstacle)
+        ET.SubElement(root.find("worldbody"), "geom", **spec.to_mj_attrib(index))
     root.find("option").attrib.update(timestep=str(settings["dt"]), gravity=f'0 0 -{settings["gravity"]}')
     for body in base.iter("body"):
         body.set("gravcomp", "1")
@@ -104,28 +98,18 @@ def build_model(settings, scales, visual=False, active_joints=5, obstacles=()):
         down_frame = Rotation.from_euler("y", 90, degrees=True).as_matrix()
         quat = np.roll(Rotation.from_matrix(local.T @ down_frame).as_quat(), 1)
     mount = ET.SubElement(flange, "body", name="cable_mount", pos=tcp.get("pos"), quat=_values(quat))
-    rope = ET.parse(ROOT / "assets/rope.xml").getroot()
-    links, length = settings["links"], settings["length"]
-    # MuJoCo divides the mass over all vertices and omits pinned vertices from dynamic bodies.
-    rope_mass = settings["mass"] * scales.mass * (links + 1) / (links + 1 - pinned_count)
-    rope.attrib.update(count=f"{links + 1} 1 1", spacing=f"{length / links} 1 1",
-                       pos=f"{length / 2} 0 0", radius=str(settings["radius"]), mass=str(rope_mass))
-    rope.find("elasticity").attrib.update(young=str(settings["young"] * scales.bend),
-                                         shear=str(settings["shear"] * scales.twist),
-                                         damping=str(settings["damping"] * scales.damping))
-    rope.find("pin").set("id", pin_ids)
-    mount.append(rope)
     equality = ET.SubElement(root, "equality")
     for joint, value in zip(JOINTS[active_joints:], settings["home"][active_joints:]):
         ET.SubElement(equality, "joint", joint1=joint, polycoef=f"{value} 0 0 0 0",
                       solref="0.004 1", solimp="0.999 0.9999 0.001")
-    xml = ET.tostring(root, encoding="unicode")
-    tip_mass = settings.get("tip_mass", 0)
-    if tip_mass:
-        spec = mj.MjSpec.from_string(xml)
-        spec.body(f"rope_{links}").mass += tip_mass
-        return spec.compile()
-    return mj.MjModel.from_xml_string(xml)
+    rope_settings = settings | {
+        "mass": settings["mass"] * scales.mass,
+        "young": settings["young"] * scales.bend,
+        "bend_damping": settings["bend_damping"] * scales.damping,
+        "rope_attachment_damping": settings["rope_attachment_damping"] * scales.damping,
+    }
+    add_rope_chain(root, mount, rope_settings, pinned=pinned_count)
+    return mj.MjModel.from_xml_string(ET.tostring(root, encoding="unicode"))
 
 
 class RopeEnv:
@@ -156,16 +140,29 @@ class RopeEnv:
         self.tcp_id = self.model.site("tcp").id
         self.ground_id = self.model.geom("ground").id
         self.wall_id = mj.mj_name2id(self.model, mj.mjtObj.mjOBJ_GEOM, "wall")
-        seg_len = self.settings["length"] / self.settings["links"]
-        self._drag_k = (0.5 * float(self.settings.get("air_density", 1.225))
-                        * float(self.settings.get("aero_cd", 0.0))
-                        * (2.0 * self.settings["radius"]) * seg_len)
+        self.obstacle_ids = np.array(
+            [mj.mj_name2id(self.model, mj.mjtObj.mjOBJ_GEOM, f"obstacle_{i}")
+             for i in range(len(self.obstacles))],
+            dtype=int,
+        )
+        self.robot_geom_ids = self._find_robot_geom_ids()
+        self._obs_geom_mask = np.zeros(self.model.ngeom + 1, dtype=bool)
+        if len(self.obstacle_ids):
+            self._obs_geom_mask[self.obstacle_ids] = True
+        self._robot_geom_mask = np.zeros(self.model.ngeom + 1, dtype=bool)
+        if len(self.robot_geom_ids):
+            self._robot_geom_mask[self.robot_geom_ids] = True
+        self._drag_k = drag_coefficient(self.settings)
         self.data.qpos[self.robot.qpos] = self.robot.home
         self.robot.command(self.data, self.robot.home[:active_joints])
         mj.mj_forward(self.model, self.data)
         settle_seconds = self.settings["settle_seconds"]
         settle_limit = self.settings.get("settle_limit", settle_seconds)
-        mj.mj_step(self.model, self.data, nstep=round(settle_seconds / self.dt))
+        # Relax only the starting state. Rollouts use the hinge losses and drag.
+        relaxation = math.exp(-3 * self.dt)
+        for _ in range(round(settle_seconds / self.dt)):
+            self.data.qvel[:] *= relaxation
+            mj.mj_step(self.model, self.data)
         while (self.data.time < settle_limit - self.dt / 2 and not self._abnormal()
                and np.max(np.abs(self.data.qvel)) > self.settings["settled_speed"]):
             interval = min(0.5, settle_limit - self.data.time)
@@ -197,6 +194,32 @@ class RopeEnv:
                 "tcp": self.data.site_xpos[self.tcp_id].copy(),
                 "joints": self.data.qpos[self.robot.qpos].copy()}
 
+    def _find_robot_geom_ids(self):
+        """Return collision geom IDs for the UR5e arm plus full rigid stick."""
+        base_id = mj.mj_name2id(self.model, mj.mjtObj.mjOBJ_BODY, "base")
+        mount_id = mj.mj_name2id(self.model, mj.mjtObj.mjOBJ_BODY, "cable_mount")
+        stick_vis = mj.mj_name2id(self.model, mj.mjtObj.mjOBJ_GEOM, "stick_visual")
+        arm_bodies = set()
+        for b in range(1, self.model.nbody):
+            cur = b
+            is_mount = False
+            while cur > 0:
+                if cur == mount_id:
+                    is_mount = True
+                    break
+                if cur == base_id:
+                    arm_bodies.add(b)
+                    break
+                cur = int(self.model.body_parentid[cur])
+            if is_mount:
+                continue
+        ids = [
+            g for g in range(self.model.ngeom)
+            if int(self.model.geom_bodyid[g]) in arm_bodies
+            and (int(self.model.geom_contype[g]) > 0 or g == stick_vis)
+        ]
+        return np.array(ids, dtype=int)
+
     def _rope_contacts(self):
         """Ground, scene/arm/wall, and self contacts, in rollout output order."""
         first, second = (self.data.contact.flex == self.flex_id).T
@@ -207,28 +230,30 @@ class RopeEnv:
                          (mixed & ~ground).any() or bool((wall & ~mixed).any()),
                          (first & second).any()])
 
+    def _obstacle_contacts(self):
+        """Return (rope_hit_obstacle, arm_hit_obstacle) booleans for active contacts."""
+        if not len(self.obstacle_ids) or not self.data.ncon:
+            return False, False
+        geoms = self.data.contact.geom
+        has_obs = self._obs_geom_mask[geoms].any(axis=1)
+        if not has_obs.any():
+            return False, False
+        first, second = (self.data.contact.flex == self.flex_id).T
+        rope_mixed = first ^ second
+        rope_hit = bool((has_obs & rope_mixed).any())
+        arm_hit = bool((has_obs & self._robot_geom_mask[geoms].any(axis=1)).any())
+        return rope_hit, arm_hit
+
     def _apply_cross_flow_drag(self):
-        if self._drag_k <= 0:
-            return
-        mj.mj_kinematics(self.model, self.data)
-        mj.mj_flex(self.model, self.data)
-        verts = self.data.flexvert_xpos[self.rope_vertices]
-        start = self.pinned_count
-        # Use centered tangent for interior vertices and backward tangent for the tip.
-        tang = np.empty((len(self.body_ids), 3))
-        if start < len(verts) - 1:
-            tang[:-1] = verts[start + 1:] - verts[start - 1:-2]
-        tang[-1] = verts[-1] - verts[-2]
-        tang /= np.maximum(np.linalg.norm(tang, axis=1, keepdims=True), 1e-9)
-        vel = self.data.cvel[self.body_ids, 3:]
-        v_perp = vel - (vel * tang).sum(axis=1, keepdims=True) * tang
-        self.data.xfrc_applied[self.body_ids, :3] = -self._drag_k * np.linalg.norm(v_perp, axis=1, keepdims=True) * v_perp
+        apply_cross_flow_drag(self.model, self.data, self.data.flexvert_xpos[self.rope_vertices],
+                              self.body_ids, self._drag_k)
 
     def execute(self, action, on_frame=None, *, record_full=True, record_tcp=False, record_pose=False,
                 record_collision=True, record_rope=False, collision_substeps=False):
         result = {"action": np.asarray(action), "valid": False,
                   "physical_params": asdict(self.scales), "collision": [False, False, False],
-                  "tracking_error": None}
+                  "obstacle_collision": False, "arm_obstacle_collision": False,
+                  "first_obstacle_contact_s": None, "tracking_error": None}
         try:
             spline = self.space.plan(action)
         except ValueError as error:
@@ -236,7 +261,9 @@ class RopeEnv:
         duration = float(spline.x[-1])
         count = math.ceil((duration + self.settings["tail_seconds"]) / self.period)
         times = np.arange(count + 1) * self.period
-        commands = spline(np.minimum(times, duration))
+        command_times = np.minimum(times, duration)
+        commands = spline(command_times)
+        velocities = spline(command_times, 1)
         tip = np.empty((count + 1, 3))
         joints = np.empty((count + 1, 6))
         if record_full or record_rope:
@@ -260,25 +287,46 @@ class RopeEnv:
         if on_frame is not None:
             on_frame(self.data, 0)
         collision = np.zeros(3, dtype=bool)
-        if record_collision and collision_substeps and self.data.ncon:
-            collision |= self._rope_contacts()
-        for tick, desired in enumerate(commands[1:], start=1):
-            self.robot.command(self.data, desired)
-            if record_collision and collision_substeps:
+        obs_hit = False
+        arm_obs_hit = False
+        first_obs_time = None
+
+        def check_contacts():
+            nonlocal obs_hit, arm_obs_hit, first_obs_time
+            if not self.data.ncon:
+                return
+            if record_collision:
+                collision[:] |= self._rope_contacts()
+            if len(self.obstacle_ids):
+                r_obs, a_obs = self._obstacle_contacts()
+                if r_obs:
+                    obs_hit = True
+                    if first_obs_time is None:
+                        first_obs_time = float(self.data.time)
+                if a_obs:
+                    arm_obs_hit = True
+
+        if collision_substeps:
+            check_contacts()
+        check_substeps = collision_substeps and (record_collision or len(self.obstacle_ids))
+        for tick, (desired, velocity) in enumerate(zip(commands[1:], velocities[1:]), start=1):
+            self.robot.command(self.data, desired, velocity)
+            if self._drag_k > 0 or check_substeps:
                 for _ in range(self.substeps):
                     if self._drag_k > 0:
+                        mj.mj_step1(self.model, self.data)
                         self._apply_cross_flow_drag()
-                    mj.mj_step(self.model, self.data)
-                    if self.data.ncon:
-                        collision |= self._rope_contacts()
+                        mj.mj_step2(self.model, self.data)
+                    else:
+                        mj.mj_step(self.model, self.data)
+                    if check_substeps:
+                        check_contacts()
             else:
-                if self._drag_k > 0:
-                    self._apply_cross_flow_drag()
                 mj.mj_step(self.model, self.data, nstep=self.substeps)
             if self._abnormal() or not np.isfinite(self.data.qpos).all():
                 return dict(result, reason="MuJoCo numerical warning", executed=True)
-            if record_collision and not collision_substeps and self.data.ncon:
-                collision |= self._rope_contacts()
+            if not collision_substeps:
+                check_contacts()
             # mj_step integrates qpos after computing these Cartesian positions.
             mj.mj_kinematics(self.model, self.data)
             mj.mj_flex(self.model, self.data)
@@ -288,6 +336,8 @@ class RopeEnv:
         result.update(valid=True, executed=True, duration=duration, times=times,
                       tip_trajectory=tip, tip64=resample(times, tip),
                       joint_trajectory=joints, command_trajectory=commands, collision=collision,
+                      obstacle_collision=obs_hit, arm_obstacle_collision=arm_obs_hit,
+                      first_obstacle_contact_s=first_obs_time,
                       tracking_error=float(np.max(np.abs(joints[:, :self.space.active_joints] - commands))))
         if record_full or record_rope:
             result["rope_trajectory"] = rope

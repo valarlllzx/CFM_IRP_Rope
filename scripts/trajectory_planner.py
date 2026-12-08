@@ -78,8 +78,10 @@ class TrajectoryPlanner:
         speed = score["speed_along_m_s"] if has_direction else score["speed_m_s"]
         if self.min_speed <= 0:
             return 0.0, 0.0
-        ratio = self.min_speed / max(float(speed), 0.05)
-        return self.speed_weight * ratio, ratio
+        spd = max(float(speed), 0.05)
+        ratio = self.min_speed / spd
+        shortfall = max(0.0, self.min_speed - spd) / self.min_speed
+        return self.speed_weight * ratio + 2.0 * shortfall, ratio
 
     def limit_cost(self, result, space):
         """L_lim: joint-position/velocity margins plus collision penalty."""

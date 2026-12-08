@@ -33,16 +33,7 @@ from envs.trajectory import (
 from scripts.trajectory_planner import TrajectoryPlanner
 
 
-# Verified dynamic diagonal whip swing (21-D: 4 waypoints x 5 joints + duration).
-REFERENCE_SWINGS = [
-    np.array([
-        -2.05, -2.05, 1.45, -2.85, 0.90,
-        -1.65, -1.60, 0.70, -1.80, 1.55,
-        -1.15, -1.35, 0.35, -1.20, 2.25,
-        -1.30, -1.55, 0.65, -1.50, 1.95,
-         2.60,
-    ], dtype=float),
-]
+REFERENCE_SWINGS = np.asarray(config("action")["whip_seeds"], dtype=float)
 
 _ENV = None
 _PLANNER = None
@@ -59,6 +50,17 @@ def _init_worker():
     _PLANNER = TrajectoryPlanner(_ENV, _TR_CFG["initial_cfm"]["planning"])
 
 
+def _sample_seed_job(seed):
+    w_rand = _ENV.space.sample(np.random.default_rng(seed))
+    res = execute_trace(_ENV, w_rand, collision_substeps=False)
+    if not res["valid"]:
+        return None
+    packed = _pack_trace(w_rand, res, np.zeros(5, dtype=np.float32))
+    if packed["quality_reason"] is None and packed["curvature_m_inv"] <= 10.0:
+        return packed
+    return None
+
+
 def _cem_solve_job(job):
     """Run warm-started CEM from ``w0`` toward 4D goal ``goal_4d``."""
     target_idx, goal_4d, w0, seed, cem_pop, cem_gens, elite_frac, warm_scale = job
@@ -68,7 +70,7 @@ def _cem_solve_job(job):
     mean = np.clip(np.asarray(w0, dtype=float), _ENV.space.minimum, _ENV.space.maximum)
     std = warm_scale * span
 
-    best = None  # (cost, accepted, action, result)
+    best = None  # (cost, accepted, action, result, score)
 
     def eval_action(act):
         nonlocal best
@@ -77,8 +79,7 @@ def _cem_solve_job(job):
             act = np.r_[act[:-1], float(sp.x[-1])]
         except ValueError:
             return None
-        res = _ENV.execute(act, record_full=False, record_rope=True,
-                           record_collision=True, collision_substeps=False)
+        res = execute_trace(_ENV, act, goal_4d, collision_substeps=False)
         if not res["valid"]:
             return None
         score = _PLANNER.cost(res, goal_4d, threshold)
@@ -90,7 +91,7 @@ def _cem_solve_job(job):
         return row
 
     scored0 = eval_action(mean)
-    if best is not None and best[1] and best[4]["distance_m"] <= 0.03 and best[4]["angle_error_deg"] <= 6.0:
+    if best is not None and best[1]:
         verified = execute_trace(_ENV, best[2], goal_4d)
         vscore = _PLANNER.cost(verified, goal_4d, threshold)
         return target_idx, goal_4d, best[2], vscore["cost"], vscore["accepted"], _pack_trace(best[2], verified, goal_4d)
@@ -112,7 +113,7 @@ def _cem_solve_job(job):
         elites = np.asarray([row[2] for row in scored[:n_elite]])
         mean = elites.mean(axis=0)
         std = np.maximum(elites.std(axis=0), 0.03 * span)
-        if best is not None and best[1] and best[4]["distance_m"] <= 0.03 and best[4]["angle_error_deg"] <= 6.0:
+        if best is not None and best[1]:
             break
 
     if best is None:
@@ -165,6 +166,7 @@ class SwingArchive:
         self.ds_cfg = ds_cfg
         self.env_cfg = env_cfg
         self.swings = []      # list of packed trace dicts
+        self.seen_actions = set()
         self.pts = []         # [N_pts, 3]
         self.dirs = []        # [N_pts, 2]
         self.swing_ids = []   # [N_pts]
@@ -173,6 +175,10 @@ class SwingArchive:
     def add(self, trace):
         if trace is None or trace["quality_reason"] is not None:
             return False
+        key = np.asarray(trace["action"], dtype=np.float32).tobytes()
+        if key in self.seen_actions:
+            return False
+        self.seen_actions.add(key)
         tip = trace["tip"]
         vel = trace["vel"]
         spd = np.linalg.norm(vel, axis=1)
@@ -189,7 +195,7 @@ class SwingArchive:
         self.swings.append(trace)
         for f in frames:
             d2, _, proj_spd = project_arrival(vel[f], tip[f], self.env_cfg["base_pos"])
-            if proj_spd >= self.ds_cfg["min_tip_speed"]:
+            if proj_spd >= max(self.ds_cfg["min_tip_speed"], 1.2):
                 self.pts.append(tip[f])
                 self.dirs.append(d2)
                 self.swing_ids.append(sid)
@@ -208,13 +214,13 @@ class SwingArchive:
         if self.tree is None:
             return self.swings[0]["action"]
         pos, d_target = goal_4d[:3], goal_4d[3:]
-        k = min(24, len(self.pts_arr))
+        k = min(48, len(self.pts_arr))
         dists, idxs = self.tree.query(pos, k=k)
         dists = np.atleast_1d(dists)
         idxs = np.atleast_1d(idxs)
         cos_sim = np.clip((self.dirs_arr[idxs] * d_target).sum(axis=1), -1.0, 1.0)
-        # Prefer closest tip path, lightly breaking ties toward matching arrival direction.
-        score = dists + 0.12 * (1.0 - cos_sim)
+        # Prefer closest tip path with matching arrival direction.
+        score = dists + 0.30 * (1.0 - cos_sim)
         best_sid = int(self.sid_arr[idxs[int(np.argmin(score))]])
         return self.swings[best_sid]["action"]
 
@@ -262,19 +268,8 @@ def generate_trace_dataset(out, *, workers=8, num_targets=None, passes=None, see
                 if g_ref is None:
                     g_ref = goal_seed
                 archive.add(_pack_trace(w_adj, res, goal_seed))
-    # Also seed diverse valid random whip swings so all arrival angles start connected if helpful,
-    # keeping strictly clean M <= 1 (collision-free, margin-ok) whips.
-    for s_idx in range(40):
-        w_rand = _ENV.space.sample(np.random.default_rng(seed + 5000 + s_idx))
-        res = execute_trace(_ENV, w_rand)
-        if res["valid"]:
-            packed = _pack_trace(w_rand, res, g_ref)
-            if packed["quality_reason"] is None and packed["curvature_m_inv"] <= 8.0:
-                archive.add(packed)
-    archive.rebuild_index()
-    if not archive.swings:
-        raise RuntimeError("No valid reference swings initialized for TRACE")
-
+    if g_ref is None:
+        raise RuntimeError("Reference swing failed to hit cone")
     # Order targets nearest to g_ref first (Algorithm 1 Line 3).
     order = np.argsort(np.linalg.norm(targets[:, :3] - g_ref[:3], axis=1))
     targets = targets[order]
@@ -284,8 +279,16 @@ def generate_trace_dataset(out, *, workers=8, num_targets=None, passes=None, see
     solved_traces = [None] * len(targets)
 
     t0 = perf_counter()
+    # Parallel exploratory whip seeds before CEM expansion.
+    n_seed = int(trace_cfg.get("seed_rollouts", 320))
     batch_size = max(workers * 3, 16)
     with ProcessPoolExecutor(max_workers=workers, initializer=_init_worker) as pool:
+        for packed in pool.map(_sample_seed_job, [seed + 5000 + i for i in range(n_seed)], chunksize=4):
+            if packed is not None:
+                archive.add(packed)
+        archive.rebuild_index()
+        print(f"TRACE seed archive: S={len(archive.swings)}, pts={len(archive.pts)} ({perf_counter() - t0:.1f}s)",
+              flush=True)
         # Lines 2-8: P passes of closest-tip-path warm-started CEM.
         for p in range(passes):
             unsolved_idx = np.flatnonzero(~solved)
@@ -392,6 +395,7 @@ def _write_hindsight_h5(out, swings, ds_cfg, env_cfg, trace_cfg, tr_cfg,
                 rows = []  # (tid, frame, goal_4d, speed)
                 kept_swings = []
                 cell_counts = Counter()
+                angle_cell_counts = Counter()
                 for sw in split_swings[split]:
                     tip = sw["tip"]
                     vel = sw["vel"]
@@ -414,9 +418,11 @@ def _write_hindsight_h5(out, swings, ds_cfg, env_cfg, trace_cfg, tr_cfg,
                         if proj_spd < ds_cfg["min_tip_speed"]:
                             continue
                         key = tuple(cells(tip[fr:fr + 1], cell_width)[0].tolist())
-                        if cell_counts[key] >= 3:
+                        angle_bin = int(np.floor((np.arctan2(d2[1], d2[0]) + np.pi) / (np.pi / 4.0))) % 8
+                        if cell_counts[key] >= 8 or angle_cell_counts[(key, angle_bin)] >= 2:
                             continue
                         cell_counts[key] += 1
+                        angle_cell_counts[(key, angle_bin)] += 1
                         g4 = np.r_[tip[fr], d2].astype(np.float32)
                         rows.append((tid, int(fr), g4, float(proj_spd)))
                         added_this_swing += 1

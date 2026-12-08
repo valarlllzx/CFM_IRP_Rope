@@ -1,0 +1,154 @@
+# Named obstacle scenes organized by spatial relationship to the rope & robot.
+# Calibrated for the 30-link inextensible articulated rope model (dt = 0.001 s).
+# Hard safety rule: every obstacle geom surface stays >= 1.92 m from wall base_pos [0, 0, 1.7],
+# leaving >= 16 cm margin strictly outside the theoretical max UR5e + 0.65m stick reach (1.756 m).
+
+scenes:
+  front_blocking:
+    category: front_blocking
+    subcategory: front
+    title: 前方阻挡型 | Front Vertical Wall Blocking
+    description: Tall 0.28m-wide vertical wall pillar stands squarely between the
+      robot and target; rope sweeps laterally around its edge, collides with the wall,
+      and whips behind it to hit the target.
+    goal: [-0.085, 2.258, 1.315]
+    expect_obstacle_collision: true
+    obstacles:
+    - type: box
+      pos: [0.0, 2.0, 1.22]
+      size: [0.14, 0.06, 1.22]
+      rgba: [0.9, 0.3, 0.22, 1.0]
+      label: front_vertical_wall
+    action: [-1.58859, -1.9792, 1.32108, -2.367, 0.95723, -1.6877, -1.61398, 0.86293,
+      -1.64107, 1.35291, -1.57121, -1.46743, 0.78793, -1.29785, 1.60521, -1.4995,
+      -1.54091, 0.60457, -1.34522, 1.38252, 1.79425]
+    camera:
+      lookat: [0.0, 1.35, 1.48]
+      distance: 3.25
+      azimuth: 20.0
+      elevation: -10.0
+      front_lookat: [-0.05, 2.08, 1.45]
+      front_distance: 2.05
+      front_azimuth: 48.0
+      front_elevation: -18.0
+      front_label: Wrap View (绕柱视角)
+  interference_below:
+    category: directional_interference
+    subcategory: below
+    title: 下方干扰型 | Below Droop Interference
+    description: Low hurdle block occupies the rope's lower hanging/drooping region
+      below the target.
+    goal: [-0.15, 2.08, 1.28]
+    expect_obstacle_collision: false
+    obstacles:
+    - type: box
+      pos: [-0.08, 2.02, 0.48]
+      size: [0.46, 0.15, 0.48]
+      rgba: [0.22, 0.62, 0.85, 1.0]
+      label: lower_hurdle_block
+    action: [-1.46082, -1.51987, 1.34895, -3.06549, 1.39275, -1.94802, -1.37385, 0.7865,
+      -2.50648, 1.15533, -1.9987, -0.95366, 0.30418, -1.45602, 1.54196, -2.46787,
+      -1.06168, 0.42358, -1.89414, 1.17552, 2.77852]
+    camera:
+      lookat: [0.0, 1.25, 1.28]
+      distance: 3.2
+      azimuth: 18.0
+      elevation: -10.0
+  interference_above:
+    category: directional_interference
+    subcategory: above
+    title: 上方干扰型 | Above Rise Interference
+    description: Overhead beam occupies the upper rising whip zone above the target.
+    goal: [0.1, 2.1, 1.88]
+    expect_obstacle_collision: false
+    obstacles:
+    - type: box
+      pos: [0.05, 2.04, 2.27]
+      size: [0.5, 0.14, 0.12]
+      rgba: [0.22, 0.62, 0.85, 1.0]
+      label: upper_lintel_beam
+    action: [-1.36655, -2.11457, 1.13551, -2.32717, 1.71807, -1.7324, -1.64701, 0.90881,
+      -1.66721, 1.74772, -2.19873, -1.15729, 0.44323, -1.13536, 1.87786, -2.26004,
+      -1.31253, 0.5624, -1.36003, 1.84564, 1.9755]
+    camera:
+      lookat: [0.0, 1.25, 1.55]
+      distance: 3.2
+      azimuth: 18.0
+      elevation: -8.0
+  interference_left:
+    category: directional_interference
+    subcategory: left
+    title: 左侧干扰型 | Left Flank Interference
+    description: Tall side column blocks the left (-X) flank alongside the rope's
+      strike corridor.
+    goal: [-0.08, 2.08, 1.48]
+    expect_obstacle_collision: false
+    obstacles:
+    - type: box
+      pos: [-0.46, 2.04, 1.12]
+      size: [0.12, 0.14, 1.12]
+      rgba: [0.22, 0.62, 0.85, 1.0]
+      label: left_flank_column
+    action: [-1.14884, -1.69452, 1.22377, -3.32242, 1.09089, -0.94185, -1.32092, 0.98608,
+      -2.59348, 1.13665, -0.88067, -1.10879, 0.98385, -1.77503, 1.86199, -0.83718,
+      -1.20734, 0.71486, -1.92968, 1.76556, 2.35905]
+    camera:
+      lookat: [-0.1, 1.3, 1.45]
+      distance: 3.2
+      azimuth: 22.0
+      elevation: -12.0
+  interference_right:
+    category: directional_interference
+    subcategory: right
+    title: 右侧干扰型 | Right Flank Interference
+    description: Tall side column blocks the right (+X) flank alongside the rope's
+      strike corridor.
+    goal: [0.08, 2.08, 1.48]
+    expect_obstacle_collision: false
+    obstacles:
+    - type: box
+      pos: [0.46, 2.04, 1.12]
+      size: [0.12, 0.14, 1.12]
+      rgba: [0.22, 0.62, 0.85, 1.0]
+      label: right_flank_column
+    action: [-1.73336, -1.83604, 1.36204, -2.8201, 1.41551, -1.61438, -1.54933, 0.66739,
+      -2.21329, 1.41243, -1.5646, -0.973, 0.21868, -1.43612, 1.44612, -1.33792, -1.10948,
+      0.3185, -1.61298, 1.52843, 2.22971]
+    camera:
+      lookat: [0.1, 1.3, 1.45]
+      distance: 3.2
+      azimuth: 18.0
+      elevation: -12.0
+  interference_above_below:
+    category: directional_interference
+    subcategory: above_below
+    title: 上下干扰结合型 | Horizontal Whip Slot
+    description: Lower block (z <= 1.22m) and upper beam (z >= 1.86m) form a 0.64m-tall
+      horizontal slot; rope must whip laterally to clear both obstacles and strike
+      inside.
+    goal: [0.0, 2.1, 1.54]
+    expect_obstacle_collision: false
+    obstacles:
+    - type: box
+      pos: [0.0, 2.08, 0.61]
+      size: [0.65, 0.15, 0.61]
+      rgba: [0.22, 0.62, 0.85, 1.0]
+      label: lower_slot_barrier
+    - type: box
+      pos: [0.0, 2.08, 2.06]
+      size: [0.65, 0.15, 0.2]
+      rgba: [0.22, 0.62, 0.85, 1.0]
+      label: upper_slot_barrier
+    action: [-1.17118, -2.08308, 0.99907, -2.6375, 1.80571, -1.11934, -1.57095, 1.08676,
+      -1.95465, 1.38004, -1.12199, -1.37823, 0.98066, -1.34671, 1.14554, -1.00973,
+      -1.33754, 0.91416, -1.53268, 1.61242, 1.80834]
+    camera:
+      lookat: [0.0, 1.35, 1.5]
+      distance: 3.25
+      azimuth: 18.0
+      elevation: -10.0
+      front_lookat: [0.0, 2.08, 1.54]
+      front_distance: 2.0
+      front_azimuth: 75.0
+      front_elevation: -8.0
+      front_label: Slot Front View (水平通道)

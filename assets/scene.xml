@@ -1,5 +1,5 @@
 <mujoco model="UR5e cable swing">
-  <option timestep="0.002" integrator="discrete" solver="Newton" iterations="24"/>
+  <option timestep="0.001" integrator="implicit" solver="Newton" iterations="24"/>
   <visual>
     <headlight ambient="0.35 0.35 0.35" diffuse="0.65 0.65 0.65"/>
     <global offwidth="960" offheight="720"/>

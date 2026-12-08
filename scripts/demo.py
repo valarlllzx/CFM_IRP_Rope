@@ -32,10 +32,10 @@ def replay(env, goal, actions, out, label):
         font = ImageFont.load_default(size=18)
     camera = mj.MjvCamera()
     camera.type = mj.mjtCamera.mjCAMERA_FREE
-    camera.lookat[:] = [0.0, 1.10, 1.45]
-    camera.distance = 3.20
-    camera.azimuth = 18.0
-    camera.elevation = -10.0
+    camera.lookat[:] = [0.05, 1.15, 1.73]
+    camera.distance = 4.60
+    camera.azimuth = 10.0
+    camera.elevation = -9.0
     with mj.Renderer(env.model, height=480, width=640) as renderer:
         for trial, action in enumerate(actions, start=1):
             env.reset(pos)

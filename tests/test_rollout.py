@@ -7,8 +7,8 @@ from envs.rope_env import RopeEnv
 
 def test_swing_and_virtual_goal():
     env = RopeEnv()
-    assert env.model.opt.timestep == 0.002
-    assert env.model.opt.integrator == mj.mjtIntegrator.mjINT_DISCRETE
+    assert env.model.opt.timestep == 0.001
+    assert env.model.opt.integrator == mj.mjtIntegrator.mjINT_IMPLICIT
     assert env.model.nflex == 1 and env.model.flex_vertadr[env.flex_id] == 0
     assert env.model.nflexvert == env.settings["links"] + 1
     assert np.isclose(env.model.body_mass[env.body_ids].sum(), env.settings["mass"])
@@ -42,6 +42,8 @@ def test_obstacles_are_optional_and_collide():
     assert blocked.model.ngeom == plain.model.ngeom + 1
     result = blocked.execute(action, collision_substeps=True)
     assert result["valid"] and result["collision"][1]
+    assert result["obstacle_collision"]
+    assert result["first_obstacle_contact_s"] is not None
 
 
 def test_short_rope_with_tip_payload():
@@ -53,53 +55,27 @@ def test_short_rope_with_tip_payload():
     assert np.isclose(observation["tcp"][2] - observation["tip"][2], 0.90, atol=2e-3)
 
 
-def test_ground_impact_limits_segment_stretch():
-    env = RopeEnv(active_joints=5)
-    rng = np.random.default_rng(312)
-    action = env.space.sample(rng)
+def test_articulated_rope_folds_in_the_fixed_recoil_without_axial_strain():
+    env = RopeEnv()
+    action = env.space.whip_seeds[0]
     result = env.execute(action, collision_substeps=True)
     assert result["valid"]
-    lengths = np.linalg.norm(np.diff(result["rope_trajectory"], axis=1), axis=2)
-    assert np.max(np.abs(lengths / (env.settings["length"] / env.settings["links"]) - 1)) < 0.02
-
-
-def test_flex_contact_classes_and_self_contact_force():
-    env = RopeEnv()
-    model, data = env.model, env.data
-    hanging = env.get_observation()["rope"]
-    joints = model.body_jntadr[env.body_ids]
-    slides = model.jnt_qposadr[joints, None] + np.arange(3)
-    pinned = env.pinned_count
-
-    def place(vertices):
-        env.reset()
-        mount_axes = data.body("cable_mount").xmat.reshape(3, 3)
-        data.qpos[slides] += (vertices[pinned:] - hanging[pinned:]) @ mount_axes
-        mj.mj_forward(model, data)
-
-    ground = hanging.copy()
-    ground[-1, 2] = env.settings["radius"] / 2
-    place(ground)
-    np.testing.assert_array_equal(env._rope_contacts(), [True, False, False])
-
-    arm = np.flatnonzero((model.geom_type == mj.mjtGeom.mjGEOM_CAPSULE) & (model.geom_contype != 0))[0]
-    touching_arm = hanging.copy()
-    touching_arm[-1] = data.geom_xpos[arm]
-    place(touching_arm)
-    np.testing.assert_array_equal(env._rope_contacts(), [False, True, False])
-
-    folded = hanging.copy()
-    folded[12:] = hanging[11:2:-1] + [1.5 * env.settings["radius"], 0, 0]
-    folded[12, 2] -= 0.049
-    place(folded)
-    np.testing.assert_array_equal(env._rope_contacts(), [False, False, True])
-    force = np.empty(6)
-    normal_forces = []
-    for i, contact in enumerate(data.contact):
-        if np.all(contact.flex == env.flex_id):
-            mj.mj_contactForce(model, data, i, force)
-            normal_forces.append(force[0])
-    assert max(normal_forces) > 0
+    rope = result["rope_trajectory"]
+    lengths = np.linalg.norm(np.diff(rope, axis=1), axis=2)
+    np.testing.assert_allclose(lengths, env.settings["length"] / env.settings["links"], atol=1e-12)
+    assert np.linalg.norm(rope[:, -1] - rope[:, 0], axis=1).min() < 0.75 * env.settings["length"]
+    # The inward part of the fixed action should bend the upper half, too.
+    upper = rope[np.argmin(np.abs(result["times"] - 1.12)), :env.settings["links"] // 2 + 1]
+    chord = upper[-1] - upper[0]
+    offset = np.linalg.norm(np.cross(upper - upper[0], chord), axis=1) / np.linalg.norm(chord)
+    assert offset.max() > 0.09
+    for start, end, limit in ((1.35, 1.70, 0.106), (1.75, 2.10, 0.035)):
+        focus = (result["times"] >= start) & (result["times"] <= end)
+        height = rope[focus, -1, 2]
+        assert np.max(height - np.minimum.accumulate(height)) < limit
+    env.reset()
+    replay = env.execute(action)
+    np.testing.assert_array_equal(replay["rope_trajectory"], rope)
 
 
 def test_part_one_single_shot_never_uses_history():
