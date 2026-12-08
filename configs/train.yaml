@@ -33,9 +33,15 @@ initial_cfm:
     limit_weight: 0.25
     joint_margin_fraction: 0.025
     velocity_margin_fraction: 0.05
-    # L_curv: favors extended, smooth rope motion without penalizing valid whip waves
+    # L_curv: favors extended, smooth rope motion without penalizing valid whip waves.
+    # Three regimes: no obstacle, obstacle avoidance (no contact), allowed wrap/contact.
     curvature_weight: 0.25
+    obstacle_curvature_weight: 0.80
+    wrap_curvature_weight: 0.15
     curvature_reference_m_inv: 6.0
+    # Hard cap on blended curvature for contact-free scenes during action search.
+    # Measured named-scene actions span 4.0-8.7 m^-1; 9.5 keeps wraps, drops tangles.
+    max_search_curvature_m_inv: 9.5
 
 # TRACE Algorithm 1 data generation (Paper IV-B1)
 trace:

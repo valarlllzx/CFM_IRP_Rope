@@ -87,3 +87,38 @@ def test_sample_brisk_action_respects_planned_duration_and_limits():
         action = sample_brisk_action(space, rng, max_planned_duration=2.30)
         spline = space.plan(action)
         assert float(spline.x[-1]) <= 2.30 + 1e-6
+
+
+def test_score_candidate_applies_curvature_blend_hinge_and_max_cap():
+    # Equal full/strike means curv_eff == full == strike; check exact hinge above 4.5 m^-1.
+    m4 = _metrics(curvature_full_m_inv=4.0, curvature_strike_m_inv=4.0)
+    m9 = _metrics(curvature_full_m_inv=9.0, curvature_strike_m_inv=9.0)
+    q4, _, r4 = score_candidate(m4, expect_obstacle_collision=False)
+    q9, _, r9 = score_candidate(m9, expect_obstacle_collision=False)
+    assert q4 and q9
+    # curv_cost(9) - curv_cost(4) = (4.20*2.25 + 1.80*1.5^2) - 4.20*1.0 = 13.50 - 4.20 = 9.30
+    assert np.isclose(r9 - r4, 9.30, atol=1e-6)
+
+    # Higher strike curl increases curv_eff more with 0.55/0.45 vs equal weights.
+    high_strike = _metrics(curvature_full_m_inv=4.0, curvature_strike_m_inv=8.0)
+    high_full = _metrics(curvature_full_m_inv=8.0, curvature_strike_m_inv=4.0)
+    _, _, r_strike = score_candidate(high_strike, expect_obstacle_collision=False)
+    _, _, r_full = score_candidate(high_full, expect_obstacle_collision=False)
+    assert r_strike < r_full
+
+    # max_curvature enforces crisp cap in clear/avoidance scenes, while preserving wraps <= 18 m^-1.
+    too_curvy = _metrics(curvature_full_m_inv=11.0, curvature_strike_m_inv=10.0)
+    q_cap_reject, obj_cap_reject, _ = score_candidate(
+        too_curvy, expect_obstacle_collision=False, max_curvature=10.0,
+    )
+    assert not q_cap_reject and obj_cap_reject > 20.0
+
+    wrap_ok = _metrics(obs_hit=True, first_obs_t_s=1.35, hit_time_s=1.42,
+                       curvature_full_m_inv=12.0, curvature_strike_m_inv=10.0)
+    wrap_lo = _metrics(obs_hit=True, first_obs_t_s=1.35, hit_time_s=1.42,
+                       curvature_full_m_inv=8.0, curvature_strike_m_inv=6.0)
+    q_w1, _, r_w1 = score_candidate(wrap_ok, expect_obstacle_collision=True, max_curvature=10.0)
+    q_w2, _, r_w2 = score_candidate(wrap_lo, expect_obstacle_collision=True, max_curvature=10.0)
+    assert q_w1 and q_w2
+    # curv_eff: 11.1 vs 7.1 -> diff = 0.35 * (4.0 / 4.0) = 0.35
+    assert np.isclose(r_w1 - r_w2, 0.35, atol=1e-6)

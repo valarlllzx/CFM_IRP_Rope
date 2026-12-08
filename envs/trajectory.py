@@ -256,6 +256,26 @@ def tip_speed(trajectory, frame, period):
     return float(np.linalg.norm(tip[frame] - tip[previous]) / period)
 
 
+def lift_action(action, active_joints, home):
+    """Widen a 3-joint action to ``active_joints`` by inserting wrist waypoints.
+
+    The raw rollout library is 12-D (3 joints). The 5-joint Part 1 line needs
+    18-D actions, so wrist waypoints are inserted at the home posture. The
+    caller can perturb them afterwards; keeping them at home is a valid,
+    in-bounds starting point.
+    """
+    action = np.asarray(action, dtype=float)
+    if active_joints == 3:
+        return action
+    if active_joints != 5:
+        raise ValueError("expected 3 or 5 active joints")
+    if action.shape[-1] != 12:
+        raise ValueError(f"cannot lift a {action.shape[-1]}-D action to 5 joints")
+    points = action[:-3].reshape(3, 3)
+    wrist = np.tile(np.asarray(home, dtype=float)[3:5], (3, 1))
+    return np.r_[np.column_stack((points, wrist)).ravel(), action[-3:]]
+
+
 def measure(result, goal, threshold=0.05, direction=None, *,
             angle_threshold_deg=10.0, min_speed_m_s=1.0, base_pos=None):
     """Score one rollout for 3D position or 4D (position + arrival direction)."""

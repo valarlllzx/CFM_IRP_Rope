@@ -303,7 +303,8 @@ def compute_rollout_metrics(result, goal, obstacles=()):
 
 
 def score_candidate(metrics, *, expect_obstacle_collision=False, hit_threshold=0.05,
-                    horizontal_only=False, min_hit_speed=1.5, min_peak_speed=2.4):
+                    horizontal_only=False, min_hit_speed=1.5, min_peak_speed=2.4,
+                    max_curvature: float | None = None):
     """Score a rollout: low curvature (dominant, no collision) + fast speed + human motion economy."""
     if metrics["arm_obs_hit"]:
         return False, np.inf, np.inf
@@ -325,12 +326,26 @@ def score_candidate(metrics, *, expect_obstacle_collision=False, hit_threshold=0
     )
     speed_ok = (metrics["tip_speed_hit_m_s"] >= min_hit_speed
                 and metrics["peak_tip_speed_m_s"] >= min_peak_speed)
-    qualified = bool(rule_ok and horiz_ok and dist <= hit_threshold and speed_ok)
 
-    # Curvature cost dominates when no collision occurs; wraps gently in collision scenes.
-    curv_eff = 0.65 * metrics["curvature_full_m_inv"] + 0.35 * metrics["curvature_strike_m_inv"]
-    curv_weight = 0.35 if (expect_obstacle_collision and obs_hit) else 2.60
-    curv_cost = curv_weight * (curv_eff / 4.0)
+    # Two-regime curvature: raised late-curl sensitivity; crisp hinge in avoidance/clear, gentle in wraps.
+    curv_eff = 0.55 * metrics["curvature_full_m_inv"] + 0.45 * metrics["curvature_strike_m_inv"]
+    in_wrap_regime = bool(expect_obstacle_collision and obs_hit)
+    if max_curvature is None:
+        curv_ok = True
+        eff_cap = None
+    elif in_wrap_regime:
+        eff_cap = max(18.0, float(max_curvature))
+        curv_ok = curv_eff <= eff_cap
+    else:
+        eff_cap = float(max_curvature)
+        curv_ok = curv_eff <= eff_cap
+
+    qualified = bool(rule_ok and horiz_ok and dist <= hit_threshold and speed_ok and curv_ok)
+
+    if in_wrap_regime:
+        curv_cost = 0.35 * (curv_eff / 4.0)
+    else:
+        curv_cost = 4.20 * (curv_eff / 4.0) + 1.80 * (max(0.0, curv_eff - 4.5) / 3.0) ** 2
 
     # Fast whipping speed reward.
     v_ref = 3.5
@@ -372,6 +387,8 @@ def score_candidate(metrics, *, expect_obstacle_collision=False, hit_threshold=0
         penalty += 1.5 * (min_hit_speed - metrics["tip_speed_hit_m_s"])
     if metrics["peak_tip_speed_m_s"] < min_peak_speed:
         penalty += 1.0 * (min_peak_speed - metrics["peak_tip_speed_m_s"])
+    if not curv_ok and eff_cap is not None:
+        penalty += 4.0 * (curv_eff - eff_cap)
     cem_objective = float(20.0 + penalty + 0.20 * rank_cost)
     return False, cem_objective, rank_cost
 
@@ -393,7 +410,8 @@ def _archive_rollout_job(job):
 
 
 def _scene_eval_job(job):
-    scene_key, obs_entries, goal, action, expect_obs, threshold, horiz_only, substeps = job
+    scene_key, obs_entries, goal, action, expect_obs, threshold, horiz_only, substeps = job[:8]
+    max_curv = job[8] if len(job) > 8 else None
     env = _get_worker_env(scene_key, obs_entries)
     try:
         spline = env.space.plan(action)
@@ -410,6 +428,7 @@ def _scene_eval_job(job):
         expect_obstacle_collision=expect_obs,
         hit_threshold=threshold,
         horizontal_only=horiz_only,
+        max_curvature=max_curv,
     )
     if not np.isfinite(cem_obj):
         return None
@@ -432,8 +451,20 @@ def _select_diverse_basins(scored_rows, count, min_action_dist=1.0):
     return selected
 
 
+def _collect_distinct_qualified(scored_rows, max_count=12, min_action_dist=0.15):
+    selected = []
+    for row in sorted(scored_rows, key=lambda r: r[2]):
+        act = row[4]
+        if all(np.linalg.norm(act[:-1] - prev[4][:-1]) >= min_action_dist for prev in selected):
+            selected.append(row)
+            if len(selected) >= max_count:
+                break
+    return selected
+
+
 def search_scene_actions(pool, scene, archive, *, seed=17, basins=3, cem_gens=4,
-                         cem_pop=16, polish_gens=3, threshold=0.045):
+                         cem_pop=16, polish_gens=3, threshold=0.045,
+                         max_curvature: float | None = None, return_qualified: bool = False):
     """Multi-basin parallel CEM search followed by Stage-2 cost-function screening."""
     obs_entries = [
         {"type": s.shape, "size": list(s.size), "pos": list(s.pos) if s.pos is not None else None,
@@ -463,7 +494,8 @@ def search_scene_actions(pool, scene, archive, *, seed=17, basins=3, cem_gens=4,
                                                         max_planned_duration=2.35))
 
     eval_jobs = [
-        (scene.name, obs_entries, goal, act, scene.expect_obstacle_collision, threshold, horiz_only, False)
+        (scene.name, obs_entries, goal, act, scene.expect_obstacle_collision,
+         threshold, horiz_only, False, max_curvature)
         for act in top_pool
     ]
     initial_rows = [r for r in pool.map(_scene_eval_job, eval_jobs, chunksize=3) if r is not None]
@@ -488,7 +520,7 @@ def search_scene_actions(pool, scene, archive, *, seed=17, basins=3, cem_gens=4,
                             env_ref.space.minimum, env_ref.space.maximum)
             jobs = [
                 (scene.name, obs_entries, goal, c, scene.expect_obstacle_collision,
-                 threshold, horiz_only, False)
+                 threshold, horiz_only, False, max_curvature)
                 for c in cands
             ]
             scored = [r for r in pool.map(_scene_eval_job, jobs, chunksize=2) if r is not None]
@@ -523,7 +555,7 @@ def search_scene_actions(pool, scene, archive, *, seed=17, basins=3, cem_gens=4,
                         env_ref.space.minimum, env_ref.space.maximum)
         jobs = [
             (scene.name, obs_entries, goal, c, scene.expect_obstacle_collision,
-             threshold, horiz_only, False)
+             threshold, horiz_only, False, max_curvature)
             for c in cands
         ]
         scored = [r for r in pool.map(_scene_eval_job, jobs, chunksize=2) if r is not None]
@@ -532,10 +564,14 @@ def search_scene_actions(pool, scene, archive, *, seed=17, basins=3, cem_gens=4,
                 qualified_pool.append(r)
 
     # Stage 2: screen all qualified hitting actions strictly with substeps=True and pick lowest rank_cost!
-    pool_to_verify = sorted(qualified_pool, key=lambda r: r[2])[:32] if qualified_pool else sorted(initial_rows, key=lambda r: r[1])[:8]
+    if return_qualified and qualified_pool:
+        distinct = _collect_distinct_qualified(qualified_pool, max_count=32, min_action_dist=0.15)
+        pool_to_verify = distinct
+    else:
+        pool_to_verify = sorted(qualified_pool, key=lambda r: r[2])[:32] if qualified_pool else sorted(initial_rows, key=lambda r: r[1])[:8]
     verify_jobs = [
         (scene.name, obs_entries, goal, r[4], scene.expect_obstacle_collision,
-         threshold, horiz_only, True)
+         threshold, horiz_only, True, max_curvature)
         for r in pool_to_verify
     ]
     verified = [r for r in pool.map(_scene_eval_job, verify_jobs, chunksize=2) if r is not None]
@@ -550,7 +586,7 @@ def search_scene_actions(pool, scene, archive, *, seed=17, basins=3, cem_gens=4,
     arm_clr = trajectory_robot_clearance(env_ref, res["joint_trajectory"][:, :5])
     rope_clr = rope_obstacle_clearance(scene.obstacles, res["rope_trajectory"][::2])
     m = compute_rollout_metrics(res, goal, obstacles=scene.obstacles)
-    return {
+    out = {
         "action": [round(float(x), 5) for x in act],
         "qualified_found": len(qual_verified),
         "qualified_pool_raw": len(qualified_pool),
@@ -559,6 +595,9 @@ def search_scene_actions(pool, scene, archive, *, seed=17, basins=3, cem_gens=4,
         "rope_clr": round(float(rope_clr), 3),
         **m,
     }
+    if return_qualified:
+        out["qualified_actions"] = [r[4] for r in _collect_distinct_qualified(qual_verified, max_count=32, min_action_dist=0.15)]
+    return out
 
 
 def _update_yaml_actions(results):
@@ -612,12 +651,18 @@ def main():
     parser.add_argument("--workers", type=int, default=6)
     parser.add_argument("--seed", type=int, default=2026)
     parser.add_argument("--scenes", nargs="+")
+    parser.add_argument("--max-curvature", type=float,
+                        help="cap blended curvature (m^-1) for contact-free scenes "
+                             "(default: train.yaml initial_cfm.planning.max_search_curvature_m_inv)")
     parser.add_argument("--write-config", action="store_true")
     parser.add_argument("--out", type=Path)
     args = parser.parse_args()
 
     scenes = load_obstacle_scenes()
     selected = list(scenes.values()) if not args.scenes else [scenes[n] for n in args.scenes]
+    max_curvature = args.max_curvature
+    if max_curvature is None:
+        max_curvature = config("train")["initial_cfm"]["planning"].get("max_search_curvature_m_inv")
     t0 = perf_counter()
 
     with ProcessPoolExecutor(max_workers=args.workers, initializer=_worker_init) as pool:
@@ -652,6 +697,7 @@ def main():
                 seed=args.seed + 1000 * (idx + 1),
                 basins=args.basins, cem_gens=args.gens, cem_pop=args.pop,
                 polish_gens=args.polish_gens, threshold=args.threshold,
+                max_curvature=max_curvature,
             )
             results[scene.name] = res
             print(

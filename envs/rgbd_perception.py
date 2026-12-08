@@ -197,6 +197,21 @@ def clear_background_cache():
         _BACKGROUND_CACHE.clear()
 
 
+def _scene_camera_signature():
+    """Pose/fovy fingerprint of the RGB-D cameras, so a moved rig invalidates the cache."""
+    from envs.config import ROOT
+
+    path = ROOT / "assets/scene.xml"
+    try:
+        text = path.read_text(encoding="utf-8")
+    except OSError:
+        return ()
+    return tuple(
+        line.strip() for line in text.splitlines()
+        if any(f'name="{name}"' in line for name in RGBD_CAMERAS)
+    )
+
+
 def get_empty_background(
     *,
     visual=True,
@@ -220,6 +235,7 @@ def get_empty_background(
         int(height),
         tuple(np.round(base_arr, 5)),
         tuple(np.round(home_arr, 5)),
+        _scene_camera_signature(),
     )
     with _BG_LOCK:
         cached = _BACKGROUND_CACHE.get(key)
