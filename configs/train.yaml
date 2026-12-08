@@ -57,3 +57,23 @@ trace:
   refine_neighbors: 2
   hindsight_stride: 1
   hindsight_max_per_swing: 60
+
+# Obstacle-conditioned Part 1 (DeepSets over K=4 inflated AABB slots, 11-D each).
+# Data: python -m datasets.build_obstacle_dataset --stage all
+obstacle_cfm:
+  dataset: data/mujoco4/initial/obstacles_dense.h5
+  out: runs/mujoco4/obstacle_cfm
+  epochs: 80
+  batch_size: 256
+  learning_rate: 0.001
+  width: 512
+  blocks: 6
+  ema_decay: 0.99
+  threads: 8
+  seeds: [17, 31, 75]
+  obstacle_mode: set
+  obstacle_slots: 4
+  obstacle_embed_dim: 64
+  obstacle_dim: 11
+  euler_steps: 50
+  max_proposals: 64

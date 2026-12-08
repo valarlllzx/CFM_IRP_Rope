@@ -125,6 +125,19 @@ runs/mujoco4/  global_cfm_dense/
 
 目标按基座坐标除以 0.60 m，再拼接四频段空间 Fourier 特征。目标与时间嵌入调制全部六个 adaLN-Zero 块。训练时间取 `sigmoid(N(0.7, 1))`，默认条件丢弃率 0.10、EMA 衰减 0.99；推理使用 16 步 Heun、1.50 倍 CFG 和 0.70 初始噪声温度。旧 checkpoint 通过保存的标准化参数与旧 Euler 路径加载。
 
+### 障碍物条件数据集（DeepSets）
+
+`datasets/build_obstacle_dataset.py` 分三段构建障碍物条件数据，每段缓存到同一个 h5，可独立重跑：
+
+1. `--stage swings`：采样轻快 5 关节甩动，在名义物理下回放一次，只保留通过质量检查（无碰撞、关节余量 ≥ 2.5%、曲率 ≤ 16 m⁻¹、峰值速度达标）的甩动，连同完整绳轨迹一起存下。
+2. `--stage scenes`：按 `datasets/obstacle_scenes.py` 采样随机障碍场景（`clear/front_wall/below/above/left/right/slot/corridor` 八类，含目标位置），再用四相机 RGB-D 感知对每个场景检测包围盒，同时保存 oracle 与感知两套 11 维槽位编码。
+3. `--stage labels`：对每个场景，用 KD-tree 找出末端经过目标 5 cm 内的甩动帧，再以**整条绳**做几何净空检查（`MIN_OBSTACLE_CLEARANCE_M = 2 cm`），为通过的场景生成 `(goal, obstacle, action, loss_weight)` 行。
+
+**为什么几何标注是精确的**：非接触障碍不改变绳索轨迹——实测间隙小到 0.84 cm 时，`tip_trajectory` 与 `rope_trajectory` 仍与空场景逐位一致。因此空场景回放一次得到的轨迹，对每个它能通过的障碍场景都是合法回放，无需逐场景重跑仿真。唯一的例外是"借障碍物甩动"（允许接触）的轨迹，这类动作在推理时交给仿真规划器处理。
+
+训练与验证按甩动 ID 互斥划分（`_swing_split_ids`），同一动作不会同时给两侧打标签。训练用 `python -m scripts.train_obstacle_cfm`，参数取自 `train.yaml:obstacle_cfm`；评估用 `python -m scripts.evaluate_obstacles`；`scripts/audit_perception.py` 核对感知精度，`scripts/audit_obstacle_labels.py` 核对标签覆盖与一致性。
+
+
 ## 历史结果（MuJoCo 3.4）
 
 - Part 1 默认加载 `runs/global_cfm_dense`，候选全部用 MuJoCo 规划回放筛选。该配置在 100 个测试目标、种子 17、每目标 32 个候选、标称 A 上的 SR@1 为 95%。
