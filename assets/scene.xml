@@ -11,5 +11,9 @@
       <geom type="sphere" size="0.020" rgba="0.3 1 0.45 0.8" contype="0" conaffinity="0"/>
     </body>
     <camera name="overview" pos="3.15 0.55 2.05" xyaxes="-0.25 0.97 0 -0.15 -0.04 0.99"/>
+    <camera name="rgbd_front_left" pos="-1.65 0.35 1.32" xyaxes="0.71758069 -0.69647538 0 0 0 1" fovy="62.0"/>
+    <camera name="rgbd_front_right" pos="1.65 0.35 1.32" xyaxes="0.71758069 0.69647538 0 0 0 1" fovy="62.0"/>
+    <camera name="rgbd_rear_left" pos="-1.55 3.65 1.32" xyaxes="-0.71824022 -0.69579522 0 0 0 1" fovy="62.0"/>
+    <camera name="rgbd_rear_right" pos="1.55 3.65 1.32" xyaxes="-0.71824022 0.69579522 0 0 0 1" fovy="62.0"/>
   </worldbody>
 </mujoco>
