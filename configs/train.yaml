@@ -75,5 +75,8 @@ obstacle_cfm:
   obstacle_slots: 4
   obstacle_embed_dim: 64
   obstacle_dim: 11
+  # Fraction of training rows whose whole obstacle set is zeroed, so the model
+  # keeps working when perception reports no obstacles (goal-only fallback).
+  obstacle_dropout: 0.15
   euler_steps: 50
   max_proposals: 64

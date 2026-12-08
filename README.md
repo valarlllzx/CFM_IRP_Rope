@@ -137,6 +137,8 @@ runs/mujoco4/  global_cfm_dense/
 
 训练与验证按甩动 ID 互斥划分（`_swing_split_ids`），同一动作不会同时给两侧打标签。训练用 `python -m scripts.train_obstacle_cfm`，参数取自 `train.yaml:obstacle_cfm`；评估用 `python -m scripts.evaluate_obstacles`；`scripts/audit_perception.py` 核对感知精度，`scripts/audit_obstacle_labels.py` 核对标签覆盖与一致性。
 
+**障碍条件丢弃**：训练时以 `obstacle_dropout`（默认 0.15）的比例把整条样本的障碍槽位清零，目标保持不变。清零后的槽位与"空场景"编码完全一致（补零槽位在标准化时已被置零），因此模型同时学会"有障碍时按几何避让"和"无障碍时退化为纯目标条件"，感知漏检或空场景不会把分布推出训练范围。注意：当前标签全部要求整条绳与障碍净空 ≥ 2 cm，`allow_contact=1` 的"借墙甩动"没有监督数据，这类场景在推理时仍由仿真规划器挑选带接触的回放。
+
 
 ## 历史结果（MuJoCo 3.4）
 

@@ -42,6 +42,9 @@ def parser():
                      help="number of obstacle slots K in set mode (0 infers from dataset)")
     cli.add_argument("--obstacle-embed-dim", type=int, default=64,
                      help="embedding width of ObstacleSetEncoder in set mode")
+    cli.add_argument("--obstacle-field", default="obstacle",
+                     help="dataset column to condition on: 'obstacle' (oracle) or "
+                          "'obstacle_rgbd' (camera-perceived slots)")
     cli.add_argument("--save-epochs", type=int, nargs="+", default=[])
     cli.add_argument("--optimizer", choices=("adamw", "adam"), default="adamw")
     cli.add_argument("--weight-decay", type=float, default=1e-5)
@@ -66,11 +69,17 @@ def train(args):
     obstacle_slots = getattr(args, "obstacle_slots", 0)
     obstacle_embed_dim = getattr(args, "obstacle_embed_dim", 64)
     use_obstacles = bool(args.obstacle_dim or obstacle_mode == "set" or obstacle_slots > 0)
-    fields = ("goal", "obstacle", "action") if use_obstacles else ("goal", "action")
+    obstacle_field = getattr(args, "obstacle_field", "obstacle")
+    fields = ("goal", obstacle_field, "action") if use_obstacles else ("goal", "action")
     train_rows = load_rows(args.dataset, "train", fields, args.limit, args.seed,
                            optional_fields=("loss_weight",))
     valid_rows = load_rows(args.dataset, "val", fields, 8192, args.seed,
                            optional_fields=("loss_weight",))
+    if use_obstacles and obstacle_field != "obstacle":
+        # Train on a specific obstacle column (e.g. the camera-perceived slots) while
+        # keeping the model's conditioning key fixed at "obstacle".
+        train_rows["obstacle"] = train_rows.pop(obstacle_field)
+        valid_rows["obstacle"] = valid_rows.pop(obstacle_field)
     action_dim = train_rows["action"].shape[1]
     goal_dim = train_rows["goal"].shape[1]
     if valid_rows["action"].shape[1] != action_dim or valid_rows["goal"].shape[1] != goal_dim:

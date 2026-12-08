@@ -191,6 +191,8 @@ def test_train_and_load_policy_roundtrip_with_set_obstacles_and_loss_weight(tmp_
             grp = f.create_group(f"{split}/A")
             grp.create_dataset("goal", data=goal_np)
             grp.create_dataset("obstacle", data=obs_np)
+            # Perceived slots differ from oracle, so conditioning on them is observable.
+            grp.create_dataset("obstacle_rgbd", data=obs_np + 0.01)
             grp.create_dataset("action", data=act_np)
             grp.create_dataset("loss_weight", data=weight_np)
 
@@ -248,6 +250,19 @@ def test_train_and_load_policy_roundtrip_with_set_obstacles_and_loss_weight(tmp_
     out2 = policy.propose({"goal": goal_np[1], "obstacle": obs_np[1]}, torch.Generator().manual_seed(9), 4, count=3)
     assert out1.shape == (3, 21)
     np.testing.assert_array_equal(out1, out2)
+
+    # --obstacle-field switches the conditioning column to the perceived slots.
+    rgbd_dir = tmp_path / "run_rgbd"
+    args.out = rgbd_dir
+    args.obstacle_field = "obstacle_rgbd"
+    train(args)
+    rgbd_policy = load_policy(rgbd_dir / "checkpoint.pt")
+    assert rgbd_policy.normalizer.stats["obstacle"][0].shape == (11,)
+    rgbd_out = rgbd_policy.propose(
+        {"goal": goal_np[1], "obstacle": obs_np[1] + 0.01},
+        torch.Generator().manual_seed(9), 4, count=3,
+    )
+    assert rgbd_out.shape == (3, 21)
 
 
 def test_encode_obstacle_slots_and_solve_global_cfm_isolation():
