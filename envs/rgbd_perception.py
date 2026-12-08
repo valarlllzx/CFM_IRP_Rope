@@ -64,7 +64,7 @@ class ObstacleBox:
     p_min: tuple[float, float, float]
     p_max: tuple[float, float, float]
     num_points: int = 0
-    allow_contact: float = 0.0
+    allow_contact: float | None = None
 
     @property
     def center(self):
@@ -349,7 +349,7 @@ def cluster_point_cloud_aabbs(
     ground_snap_m=DEFAULT_GROUND_SNAP_M,
     inflate_m=DEFAULT_INFLATE_M,
     max_k=DEFAULT_MAX_SLOTS,
-    allow_contact=0.0,
+    allow_contact=None,
     return_details=False,
 ):
     """Cluster denoised 3D points and fit ground-snapped, safety-inflated AABBs."""
@@ -385,7 +385,7 @@ def cluster_point_cloud_aabbs(
             p_min=tuple(float(v) for v in p_min),
             p_max=tuple(float(v) for v in p_max),
             num_points=int(len(cpts)),
-            allow_contact=float(allow_contact),
+            allow_contact=None if allow_contact is None else float(allow_contact),
         )
         candidates.append((raw_box, pt_mask))
 
@@ -414,7 +414,7 @@ def perceive_scene(
     roi_bounds=DEFAULT_ROI_BOUNDS,
     inflate_m=DEFAULT_INFLATE_M,
     max_slots=DEFAULT_MAX_SLOTS,
-    allow_contact=0.0,
+    allow_contact=None,
     include_rgb=False,
 ):
     """Run full 4-camera RGB-D depth sensing, clustering, and inflated AABB fitting."""
@@ -466,7 +466,7 @@ def detect_obstacle_boxes(
     *,
     inflate_m=DEFAULT_INFLATE_M,
     max_slots=DEFAULT_MAX_SLOTS,
-    allow_contact=0.0,
+    allow_contact=None,
     background=None,
     roi_bounds=DEFAULT_ROI_BOUNDS,
 ):
@@ -545,12 +545,14 @@ def obstacle_specs_to_boxes(obstacles, *, inflate_m=DEFAULT_INFLATE_M, allow_con
 def _unpack_box_bounds(box):
     """Extract (p_min, p_max, box_allow_contact) from ObstacleBox, tuple, dict, or ObstacleSpec."""
     if isinstance(box, ObstacleBox):
-        return np.asarray(box.p_min, dtype=np.float64), np.asarray(box.p_max, dtype=np.float64), float(box.allow_contact)
+        flag = None if box.allow_contact is None else float(box.allow_contact)
+        return np.asarray(box.p_min, dtype=np.float64), np.asarray(box.p_max, dtype=np.float64), flag
     if isinstance(box, ObstacleSpec):
         converted = obstacle_spec_to_box(box, inflate_m=0.0)
-        return np.asarray(converted.p_min, dtype=np.float64), np.asarray(converted.p_max, dtype=np.float64), 0.0
+        return np.asarray(converted.p_min, dtype=np.float64), np.asarray(converted.p_max, dtype=np.float64), None
     if isinstance(box, dict):
-        flag = float(box.get("allow_contact", 0.0))
+        raw_flag = box.get("allow_contact")
+        flag = None if raw_flag is None else float(raw_flag)
         if "p_min" in box and "p_max" in box:
             return np.asarray(box["p_min"], dtype=np.float64), np.asarray(box["p_max"], dtype=np.float64), flag
         if "min" in box and "max" in box:
@@ -560,12 +562,12 @@ def _unpack_box_bounds(box):
             h = np.asarray(box["half_extents"], dtype=np.float64)
             return c - h, c + h, flag
         if "pos" in box and "size" in box:
-            converted = obstacle_spec_to_box(box, inflate_m=0.0, allow_contact=flag)
+            converted = obstacle_spec_to_box(box, inflate_m=0.0, allow_contact=0.0 if flag is None else flag)
             return np.asarray(converted.p_min, dtype=np.float64), np.asarray(converted.p_max, dtype=np.float64), flag
         raise ValueError(f"unrecognized box dictionary keys: {sorted(box)}")
     arr = np.asarray(box, dtype=np.float64)
     if arr.shape == (2, 3):
-        return arr[0], arr[1], 0.0
+        return arr[0], arr[1], None
     raise ValueError(f"unsupported box representation: {type(box).__name__}")
 
 
@@ -621,7 +623,7 @@ def encode_obstacle_slots(
         elif allow_contact is not None:
             flag = float(allow_contact)
         else:
-            flag = float(box_flag)
+            flag = 0.0 if box_flag is None else float(box_flag)
         slots[idx, 0] = 1.0
         slots[idx, 1:4] = rel_base
         slots[idx, 4:7] = half
