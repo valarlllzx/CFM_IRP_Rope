@@ -78,5 +78,8 @@ obstacle_cfm:
   # Fraction of training rows whose whole obstacle set is zeroed, so the model
   # keeps working when perception reports no obstacles (goal-only fallback).
   obstacle_dropout: 0.15
+  # Condition on the camera-perceived slots (the deployment input) rather than
+  # the oracle boxes; both encodings agree to 1.6 mm on the stored scenes.
+  obstacle_field: obstacle_rgbd
   euler_steps: 50
   max_proposals: 64
