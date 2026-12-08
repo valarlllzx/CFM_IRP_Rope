@@ -282,103 +282,105 @@ def build_labels(swings_path, scenes_path, split, out_path, *, max_per_scene=16,
             "max_search_curvature_m_inv")
     t0 = perf_counter()
 
-    with h5py.File(swings_path) as f:
-        actions = f["action"][:]
-        tip_offsets = f["tip_offsets"][:]
-        tips_all = f["tip"][:]
-        vel_offsets = f["vel_offsets"][:]
-        vels_all = f["vel"][:]
-        rope_nodes = f["rope_nodes"][:]
-        rope_offsets = f["rope_offsets"][:]
-        curvs = f["curvature_m_inv"][:]
-    n_swings = len(actions)
-    tips = [tips_all[tip_offsets[i]:tip_offsets[i + 1]] for i in range(n_swings)]
-    vels = [vels_all[vel_offsets[i]:vel_offsets[i + 1]] for i in range(n_swings)]
-    allowed_swings = _swing_split_ids(n_swings, seed)[split]
+    with h5py.File(swings_path) as swings_file:
+        actions = swings_file["action"][:]
+        tip_offsets = swings_file["tip_offsets"][:]
+        tips_all = swings_file["tip"][:]
+        vel_offsets = swings_file["vel_offsets"][:]
+        vels_all = swings_file["vel"][:]
+        rope_offsets = swings_file["rope_offsets"][:]
+        curvs = swings_file["curvature_m_inv"][:]
+        # Rope nodes stay on disk: at 8000 swings the full array is ~360 MB, and
+        # only the candidate swings of each scene are ever read.
+        rope_nodes = swings_file["rope_nodes"]
+        n_swings = len(actions)
+        tips = [tips_all[tip_offsets[i]:tip_offsets[i + 1]] for i in range(n_swings)]
+        vels = [vels_all[vel_offsets[i]:vel_offsets[i + 1]] for i in range(n_swings)]
+        allowed_swings = _swing_split_ids(n_swings, seed)[split]
 
-    # One flat point cloud of every dynamic tip frame of this split's swings.
-    frame_rows, frame_ids = [], []
-    for sid in sorted(allowed_swings):
-        tip, vel = tips[sid], vels[sid]
-        speed = np.linalg.norm(vel, axis=1)
-        disp = np.linalg.norm(tip - tip[:1], axis=1)
-        valid = (speed >= min_speed) & (disp >= min_disp)
-        if not valid.any():
-            continue
-        frames = np.flatnonzero(valid)
-        frame_ids.append(np.column_stack((np.full(len(frames), sid), frames)))
-        frame_rows.append(tip[frames])
-    if not frame_rows:
-        raise RuntimeError("no dynamic swing frames available")
-    frame_ids = np.vstack(frame_ids)
-    frame_pts = np.vstack(frame_rows)
-    tree = cKDTree(frame_pts)
-
-    with h5py.File(scenes_path) as f:
-        goals = f["goal"][:]
-        allow = f["allow_contact"][:]
-        rgbd = f["rgbd"][:]
-        oracle = f["oracle"][:]
-        specs_raw = [json.loads(s) for s in f["specs"].asstr()[:]]
-
-    rows = {key: [] for key in ("goal", "obstacle", "obstacle_rgbd", "action", "scene_id",
-                                "swing_id", "frame", "speed_m_s", "loss_weight")}
-    counts = Counter(scenes=len(goals))
-    for cid, goal in enumerate(goals):
-        specs = tuple(ObstacleSpec.from_entry(e) for e in specs_raw[cid])
-        # Candidate tip frames within the hit threshold of this goal.
-        idxs = np.asarray(tree.query_ball_point(goal, threshold), dtype=np.int64)
-        if not len(idxs):
-            counts["no_candidate"] += 1
-            continue
-        order = np.argsort(np.linalg.norm(frame_pts[idxs] - goal, axis=1))
-        chosen, seen_swings = [], set()
-        for i in idxs[order]:
-            sid, frame = int(frame_ids[i, 0]), int(frame_ids[i, 1])
-            if sid in seen_swings:
-                continue
+        # One flat point cloud of every dynamic tip frame of this split's swings.
+        frame_rows, frame_ids = [], []
+        for sid in sorted(allowed_swings):
             tip, vel = tips[sid], vels[sid]
-            if not workspace_cone_mask(tip[frame:frame + 1], env_cfg)[0]:
+            speed = np.linalg.norm(vel, axis=1)
+            disp = np.linalg.norm(tip - tip[:1], axis=1)
+            valid = (speed >= min_speed) & (disp >= min_disp)
+            if not valid.any():
                 continue
-            if not region_mask(tip[frame:frame + 1], split, ds_cfg)[0]:
+            frames = np.flatnonzero(valid)
+            frame_ids.append(np.column_stack((np.full(len(frames), sid), frames)))
+            frame_rows.append(tip[frames])
+        if not frame_rows:
+            raise RuntimeError("no dynamic swing frames available")
+        frame_ids = np.vstack(frame_ids)
+        frame_pts = np.vstack(frame_rows)
+        tree = cKDTree(frame_pts)
+
+        with h5py.File(scenes_path) as f:
+            goals = f["goal"][:]
+            allow = f["allow_contact"][:]
+            rgbd = f["rgbd"][:]
+            oracle = f["oracle"][:]
+            specs_raw = [json.loads(s) for s in f["specs"].asstr()[:]]
+
+        rows = {key: [] for key in ("goal", "obstacle", "obstacle_rgbd", "action", "scene_id",
+                                    "swing_id", "frame", "speed_m_s", "loss_weight")}
+        counts = Counter(scenes=len(goals))
+        for cid, goal in enumerate(goals):
+            specs = tuple(ObstacleSpec.from_entry(e) for e in specs_raw[cid])
+            # Candidate tip frames within the hit threshold of this goal.
+            idxs = np.asarray(tree.query_ball_point(goal, threshold), dtype=np.int64)
+            if not len(idxs):
+                counts["no_candidate"] += 1
                 continue
-            d2, _, proj_speed = project_arrival(vel[frame], tip[frame], base_pos)
-            if proj_speed < min_speed:
-                continue
-            # Obstacle clearance over the whole swing (rope geometry, not the tip).
-            if specs:
-                lo, hi = int(rope_offsets[sid]), int(rope_offsets[sid + 1])
-                rope = rope_nodes[lo:hi]
-                if rope_obstacle_clearance(specs, rope) < MIN_OBSTACLE_CLEARANCE_M:
+            order = np.argsort(np.linalg.norm(frame_pts[idxs] - goal, axis=1))
+            chosen, seen_swings = [], set()
+            for i in idxs[order]:
+                sid, frame = int(frame_ids[i, 0]), int(frame_ids[i, 1])
+                if sid in seen_swings:
                     continue
-                hit_tick = frame
-                curv_eff = _blended_curvature(rope, tip, hit_tick, period)
-                if max_curvature is not None and curv_eff > float(max_curvature):
-                    counts["curvature"] += 1
+                tip, vel = tips[sid], vels[sid]
+                if not workspace_cone_mask(tip[frame:frame + 1], env_cfg)[0]:
                     continue
-            seen_swings.add(sid)
-            dist = float(np.linalg.norm(tip[frame] - goal))
-            # Quality weight: closer approach, faster strike, straighter rope.
-            weight = (1.0 + 2.0 * (1.0 - dist / threshold)
-                      + 0.5 * min(proj_speed / 3.0, 1.5)
-                      + 0.5 * max(0.0, 1.0 - curvs[sid] / 8.0))
-            chosen.append((sid, frame, d2, proj_speed, weight))
-            if len(chosen) >= max_per_scene:
-                break
-        if not chosen:
-            counts["no_clear_candidate"] += 1
-            continue
-        for sid, frame, d2, proj_speed, weight in chosen:
-            rows["goal"].append(np.r_[tips[sid][frame], d2].astype(np.float32))
-            rows["obstacle"].append(oracle[cid])
-            rows["obstacle_rgbd"].append(rgbd[cid])
-            rows["action"].append(actions[sid])
-            rows["scene_id"].append(cid)
-            rows["swing_id"].append(sid)
-            rows["frame"].append(frame)
-            rows["speed_m_s"].append(float(proj_speed))
-            rows["loss_weight"].append(float(weight))
-        counts["labelled_scenes"] += 1
+                if not region_mask(tip[frame:frame + 1], split, ds_cfg)[0]:
+                    continue
+                d2, _, proj_speed = project_arrival(vel[frame], tip[frame], base_pos)
+                if proj_speed < min_speed:
+                    continue
+                # Obstacle clearance over the whole swing (rope geometry, not the tip).
+                if specs:
+                    lo, hi = int(rope_offsets[sid]), int(rope_offsets[sid + 1])
+                    rope = rope_nodes[lo:hi]
+                    if rope_obstacle_clearance(specs, rope) < MIN_OBSTACLE_CLEARANCE_M:
+                        continue
+                    hit_tick = frame
+                    curv_eff = _blended_curvature(rope, tip, hit_tick, period)
+                    if max_curvature is not None and curv_eff > float(max_curvature):
+                        counts["curvature"] += 1
+                        continue
+                seen_swings.add(sid)
+                dist = float(np.linalg.norm(tip[frame] - goal))
+                # Quality weight: closer approach, faster strike, straighter rope.
+                weight = (1.0 + 2.0 * (1.0 - dist / threshold)
+                          + 0.5 * min(proj_speed / 3.0, 1.5)
+                          + 0.5 * max(0.0, 1.0 - curvs[sid] / 8.0))
+                chosen.append((sid, frame, d2, proj_speed, weight))
+                if len(chosen) >= max_per_scene:
+                    break
+            if not chosen:
+                counts["no_clear_candidate"] += 1
+                continue
+            for sid, frame, d2, proj_speed, weight in chosen:
+                rows["goal"].append(np.r_[tips[sid][frame], d2].astype(np.float32))
+                rows["obstacle"].append(oracle[cid])
+                rows["obstacle_rgbd"].append(rgbd[cid])
+                rows["action"].append(actions[sid])
+                rows["scene_id"].append(cid)
+                rows["swing_id"].append(sid)
+                rows["frame"].append(frame)
+                rows["speed_m_s"].append(float(proj_speed))
+                rows["loss_weight"].append(float(weight))
+            counts["labelled_scenes"] += 1
 
     if not rows["goal"]:
         raise RuntimeError(f"no {split} labels: {dict(counts)}")
