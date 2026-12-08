@@ -7,7 +7,9 @@ from envs.obstacles import (
     ObstacleSpec,
     compute_robot_motion_radius,
     load_obstacle_scenes,
+    rope_obstacle_clearance,
     scene_min_base_distance,
+    surface_distance_points,
     trajectory_robot_clearance,
     validate_obstacle_clearance,
 )
@@ -90,3 +92,23 @@ def test_obstacle_scenes_physics_and_behaviors(scene_name):
     if scene_name == "interference_above_below":
         win = res["rope_trajectory"][max(0, hit_tick - 10):min(len(res["times"]), hit_tick + 5)]
         assert float(np.ptp(win[:, :, 0])) > float(np.ptp(win[:, :, 2]))
+
+
+def test_vectorized_surface_distance_matches_scalar():
+    """The vectorized clearance path must agree with the scalar one for every shape."""
+    rng = np.random.default_rng(5)
+    specs = [
+        ObstacleSpec(shape="box", size=(0.1, 0.12, 0.9), pos=(-0.6, 2.1, 0.9)),
+        ObstacleSpec(shape="box", size=(0.2, 0.1, 0.3), pos=(0.5, 2.2, 0.6),
+                     euler=(10.0, 20.0, 30.0)),
+        ObstacleSpec(shape="sphere", size=(0.2,), pos=(0.3, 2.0, 1.4)),
+        ObstacleSpec(shape="capsule", size=(0.05, 0.4), pos=(0.1, 2.2, 1.2)),
+        ObstacleSpec(shape="cylinder", size=(0.08, 0.3), pos=(-0.2, 2.3, 1.1)),
+    ]
+    pts = rng.uniform([-0.8, 1.7, 0.2], [0.8, 2.6, 1.9], size=(300, 3))
+    for spec in specs:
+        scalar = np.array([spec.surface_distance(p) for p in pts])
+        np.testing.assert_allclose(surface_distance_points(spec, pts), scalar, atol=1e-12)
+    scalar_min = min(spec.surface_distance(p) for spec in specs for p in pts)
+    assert np.isclose(rope_obstacle_clearance(specs, pts), scalar_min, atol=1e-12)
+    assert rope_obstacle_clearance((), pts) == float("inf")
