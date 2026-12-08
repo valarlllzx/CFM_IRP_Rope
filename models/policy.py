@@ -34,6 +34,11 @@ def load_policy(path: Path):
         solver="euler", time_logit_mean=None)))
     if "goal_dim" not in options:
         options["goal_dim"] = checkpoint.get("goal_dim", checkpoint["normalizer"]["goal"][0].shape[0])
+    for key, default in (("obstacle_mode", "flat"), ("obstacle_slots", 0), ("obstacle_embed_dim", 64)):
+        if key not in options and key in checkpoint:
+            options[key] = checkpoint[key]
+        else:
+            options.setdefault(key, default)
     model = InitialCFM(checkpoint["width"], checkpoint.get("action_dim", 21),
                        checkpoint.get("obstacle_dim", 0), **options)
     model.load_state_dict(checkpoint["weights"])

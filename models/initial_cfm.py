@@ -19,6 +19,35 @@ class FourierGoal(nn.Module):
         return self.network(torch.cat((goal, angle.sin().flatten(1), angle.cos().flatten(1)), dim=1))
 
 
+class ObstacleSetEncoder(nn.Module):
+    """Permutation-invariant DeepSets encoder over (B, K, D) obstacle slot features."""
+
+    def __init__(self, slot_dim=11, embed_dim=64, hidden_dim=None):
+        super().__init__()
+        hidden_dim = embed_dim if hidden_dim is None else hidden_dim
+        if slot_dim < 1 or embed_dim < 1 or hidden_dim < 1:
+            raise ValueError("obstacle encoder dimensions must be positive")
+        self.slot_dim = slot_dim
+        self.embed_dim = embed_dim
+        self.phi = mlp(slot_dim, hidden_dim, hidden_dim)
+        self.rho = mlp(2 * hidden_dim, embed_dim, embed_dim)
+
+    def forward(self, obstacle):
+        if obstacle.ndim != 3 or obstacle.shape[-1] != self.slot_dim:
+            raise ValueError(
+                f"expected (B, K, {self.slot_dim}) obstacle tensor, got {tuple(obstacle.shape)}"
+            )
+        if obstacle.shape[1] == 0:
+            return obstacle.new_zeros((obstacle.shape[0], self.embed_dim))
+        mask = (obstacle[..., :1] > 0.5).to(obstacle.dtype)
+        hidden = self.phi(obstacle) * mask
+        mean_pool = hidden.sum(dim=1) / mask.sum(dim=1).clamp_min(1.0)
+        has_any = mask.sum(dim=1) > 0
+        max_raw = hidden.masked_fill(mask == 0, -1e9).max(dim=1).values
+        max_pool = torch.where(has_any, max_raw, torch.zeros_like(max_raw))
+        return self.rho(torch.cat((mean_pool, max_pool), dim=-1))
+
+
 class InitialCFM(ConditionalFlow):
     """Global CFM over the whole swing, conditioned on g = (p*, cos theta*, sin theta*).
 
@@ -28,7 +57,8 @@ class InitialCFM(ConditionalFlow):
 
     def __init__(self, width=512, action_dim=21, obstacle_dim=0, *, blocks=6, goal_dim=5,
                  goal_bands=0, solver="euler", time_logit_mean=None, condition_dropout=0.0,
-                 guidance=1.0, temperature=1.0):
+                 guidance=1.0, temperature=1.0, obstacle_mode="flat", obstacle_slots=0,
+                 obstacle_embed_dim=64):
         super().__init__()
         if blocks < 1 or goal_bands < 0 or goal_dim < 3 or solver not in ("heun", "euler"):
             raise ValueError("invalid CFM depth, goal dim, Fourier bands or solver")
@@ -36,6 +66,15 @@ class InitialCFM(ConditionalFlow):
             raise ValueError("guided sampling requires training with conditional dropout")
         if temperature <= 0:
             raise ValueError("sampling temperature must be positive")
+        if obstacle_mode not in ("flat", "set"):
+            raise ValueError(f"unsupported obstacle_mode: {obstacle_mode}")
+        if obstacle_dim < 0 or obstacle_slots < 0 or obstacle_embed_dim < 1:
+            raise ValueError("invalid obstacle conditioning dimensions")
+        if obstacle_mode == "set" and obstacle_dim == 0:
+            if obstacle_slots > 0:
+                obstacle_dim = 11
+            else:
+                raise ValueError("set obstacle mode requires positive obstacle_dim or obstacle_slots")
         self.goal_dim = goal_dim
         self.solver = solver
         self.time_logit_mean = time_logit_mean
@@ -43,6 +82,9 @@ class InitialCFM(ConditionalFlow):
         self.guidance = guidance
         self.temperature = temperature
         self.obstacle_dim = obstacle_dim
+        self.obstacle_mode = obstacle_mode
+        self.obstacle_slots = obstacle_slots
+        self.obstacle_embed_dim = obstacle_embed_dim
         if goal_bands:
             self.goal = FourierGoal(width, goal_bands, goal_dim=goal_dim)
             condition = width
@@ -50,8 +92,14 @@ class InitialCFM(ConditionalFlow):
             self.goal = nn.Identity()
             condition = goal_dim
         if obstacle_dim:
-            self.obstacle = mlp(obstacle_dim, 32, 32)
-            condition += 32
+            if obstacle_mode == "set":
+                self.obstacle = ObstacleSetEncoder(
+                    slot_dim=obstacle_dim, embed_dim=obstacle_embed_dim
+                )
+                condition += obstacle_embed_dim
+            else:
+                self.obstacle = mlp(obstacle_dim, 32, 32)
+                condition += 32
         self.field = VelocityField(condition, width, action_dim, blocks=blocks)
 
     def encode(self, batch):
@@ -62,5 +110,11 @@ class InitialCFM(ConditionalFlow):
         if self.obstacle_dim:
             if "obstacle" not in batch:
                 raise KeyError("this model was built with obstacle_dim but the batch has no 'obstacle' field")
-            parts.append(self.obstacle(batch["obstacle"]))
+            obstacle = batch["obstacle"]
+            if self.obstacle_mode == "set" and self.obstacle_slots and obstacle.ndim == 3:
+                if obstacle.shape[1] != self.obstacle_slots:
+                    raise ValueError(
+                        f"expected {self.obstacle_slots} obstacle slots, got {obstacle.shape[1]}"
+                    )
+            parts.append(self.obstacle(obstacle))
         return parts[0] if len(parts) == 1 else torch.cat(parts, dim=-1)

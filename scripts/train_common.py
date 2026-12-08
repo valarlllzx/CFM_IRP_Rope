@@ -36,6 +36,12 @@ def parser():
     cli.add_argument("--limit", type=int)
     cli.add_argument("--obstacle-dim", type=int, default=0,
                      help="reserved environment-conditioning width; 0 keeps the model goal-only")
+    cli.add_argument("--obstacle-mode", choices=("flat", "set"), default="flat",
+                     help="obstacle encoder mode: flat MLP or permutation-invariant set encoder")
+    cli.add_argument("--obstacle-slots", type=int, default=0,
+                     help="number of obstacle slots K in set mode (0 infers from dataset)")
+    cli.add_argument("--obstacle-embed-dim", type=int, default=64,
+                     help="embedding width of ObstacleSetEncoder in set mode")
     cli.add_argument("--save-epochs", type=int, nargs="+", default=[])
     cli.add_argument("--optimizer", choices=("adamw", "adam"), default="adamw")
     cli.add_argument("--weight-decay", type=float, default=1e-5)
@@ -56,20 +62,46 @@ def train(args):
     torch.set_num_threads(args.threads)
     torch.manual_seed(args.seed)
     fit_rng = torch.Generator().manual_seed(args.seed + 1)
-    fields = ("goal", "action") if not args.obstacle_dim else ("goal", "obstacle", "action")
-    train_rows = load_rows(args.dataset, "train", fields, args.limit, args.seed)
-    valid_rows = load_rows(args.dataset, "val", fields, 8192, args.seed)
+    obstacle_mode = getattr(args, "obstacle_mode", "flat")
+    obstacle_slots = getattr(args, "obstacle_slots", 0)
+    obstacle_embed_dim = getattr(args, "obstacle_embed_dim", 64)
+    use_obstacles = bool(args.obstacle_dim or obstacle_mode == "set" or obstacle_slots > 0)
+    fields = ("goal", "obstacle", "action") if use_obstacles else ("goal", "action")
+    train_rows = load_rows(args.dataset, "train", fields, args.limit, args.seed,
+                           optional_fields=("loss_weight",))
+    valid_rows = load_rows(args.dataset, "val", fields, 8192, args.seed,
+                           optional_fields=("loss_weight",))
     action_dim = train_rows["action"].shape[1]
     goal_dim = train_rows["goal"].shape[1]
     if valid_rows["action"].shape[1] != action_dim or valid_rows["goal"].shape[1] != goal_dim:
         raise ValueError("training and validation action/goal widths differ")
+    if use_obstacles:
+        obs_train = train_rows["obstacle"]
+        obs_val = valid_rows["obstacle"]
+        if obstacle_mode == "set":
+            if obs_train.ndim != 3 or obs_val.ndim != 3:
+                raise ValueError("set obstacle mode requires 3D (N, K, D) obstacle tensors")
+            obstacle_slots = obstacle_slots or int(obs_train.shape[1])
+            obstacle_dim = args.obstacle_dim or int(obs_train.shape[2])
+            if (obs_train.shape[1:] != (obstacle_slots, obstacle_dim)
+                    or obs_val.shape[1:] != (obstacle_slots, obstacle_dim)):
+                raise ValueError("training and validation obstacle slot shapes differ")
+        else:
+            if obs_train.ndim != 2 or obs_val.ndim != 2:
+                raise ValueError("flat obstacle mode requires 2D (N, D) obstacle tensors")
+            obstacle_dim = args.obstacle_dim or int(obs_train.shape[1])
+            if obs_train.shape[1] != obstacle_dim or obs_val.shape[1] != obstacle_dim:
+                raise ValueError("training and validation obstacle widths differ")
+    else:
+        obstacle_dim = 0
     if not 0 <= args.ema_decay < 1:
         raise ValueError("EMA decay must be in [0, 1)")
     flow = dict(blocks=args.blocks, goal_dim=goal_dim, goal_bands=args.goal_bands,
                 solver=args.solver, time_logit_mean=args.time_logit_mean,
                 condition_dropout=args.condition_dropout, guidance=args.guidance,
-                temperature=args.temperature)
-    model = InitialCFM(args.width, action_dim, args.obstacle_dim, **flow)
+                temperature=args.temperature, obstacle_mode=obstacle_mode,
+                obstacle_slots=obstacle_slots, obstacle_embed_dim=obstacle_embed_dim)
+    model = InitialCFM(args.width, action_dim, obstacle_dim, **flow)
     averaged = deepcopy(model).eval().requires_grad_(False) if args.ema_decay else model
     goal_scale = None if goal_dim == 5 else config("train")["initial_cfm"]["goal_scale_m"]
     normalizer = Normalizer.fit(train_rows, goal_scale=goal_scale)
@@ -113,7 +145,7 @@ def train(args):
             writer.add_scalar("loss/validation", val_loss, epoch)
             if val_loss < best or epoch in args.save_epochs:
                 bundle = {"kind": "initial", "width": args.width, "action_dim": action_dim,
-                          "goal_dim": goal_dim, "obstacle_dim": args.obstacle_dim,
+                          "goal_dim": goal_dim, "obstacle_dim": obstacle_dim,
                           "seed": args.seed, "epoch": epoch, "validation": val_loss,
                           "weights": averaged.state_dict(), "normalizer": normalizer.stats,
                           "flow": flow, "goal_scale_m": goal_scale, "ema_decay": args.ema_decay}
