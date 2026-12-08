@@ -203,13 +203,49 @@ def trajectory_robot_clearance(env, joint_trajectory):
     return float(min_dist)
 
 
+def surface_distance_points(spec, points):
+    """Signed distance (m) from each 3D point to this obstacle's outer surface (vectorized)."""
+    pts = np.asarray(points, dtype=float).reshape(-1, 3)
+    if spec.shape == "sphere":
+        return np.linalg.norm(pts - np.asarray(spec.pos, dtype=float), axis=1) - spec.size[0]
+    if spec.shape == "box":
+        center = np.asarray(spec.pos, dtype=float)
+        half = np.asarray(spec.size, dtype=float)
+        local = pts - center
+        if spec.euler is not None:
+            local = Rotation.from_euler("xyz", spec.euler, degrees=True).inv().apply(local)
+        delta = np.abs(local) - half
+        outside = np.linalg.norm(np.maximum(delta, 0.0), axis=1)
+        inside = np.minimum(delta.max(axis=1), 0.0)
+        return outside + inside
+    a, b = _segment_endpoints(spec)
+    ab = b - a
+    ab_norm = float(np.linalg.norm(ab))
+    radius = float(spec.size[0])
+    if ab_norm <= 1e-12:
+        return np.linalg.norm(pts - a, axis=1) - radius
+    axis = ab / ab_norm
+    if spec.shape == "capsule":
+        u = np.clip(((pts - a) @ ab) / (ab_norm ** 2), 0.0, 1.0)
+        return np.linalg.norm(pts - (a + u[:, None] * ab), axis=1) - radius
+    # Finite cylinder around axis a->b.
+    mid = 0.5 * (a + b)
+    rel = pts - mid
+    axial = np.abs(rel @ axis) - 0.5 * ab_norm
+    radial = np.linalg.norm(rel - (rel @ axis)[:, None] * axis, axis=1) - radius
+    return np.hypot(np.maximum(axial, 0.0), np.maximum(radial, 0.0)) + np.minimum(
+        np.maximum(axial, radial), 0.0)
+
+
 def rope_obstacle_clearance(obstacles, rope_trajectory):
     """Minimum distance (m) from any rope vertex across a rollout to any obstacle surface."""
     specs = [ObstacleSpec.from_entry(item) for item in obstacles]
     if not specs:
         return math.inf
     pts = np.asarray(rope_trajectory, dtype=float).reshape(-1, 3)
-    return min(spec.surface_distance(p) for spec in specs for p in pts)
+    if not len(pts):
+        return math.inf
+    return float(min(surface_distance_points(spec, pts).min() for spec in specs))
 
 
 def load_obstacle_scenes(path=None, *, min_radius_m=DEFAULT_MIN_SURFACE_RADIUS_M):
