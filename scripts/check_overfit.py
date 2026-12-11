@@ -41,7 +41,7 @@ def main():
     raw = {"goal": torch.from_numpy(goals[indices]), "action": torch.from_numpy(actions[indices])}
     normalizer = Normalizer.fit(raw)
     rows = normalizer.encode(raw)
-    model = InitialCFM(action_dim=actions.shape[1])
+    model = InitialCFM(action_dim=actions.shape[1], goal_dim=3)
     optimizer = torch.optim.AdamW(model.parameters(), lr=0.002)
     repeated = {key: value.repeat(16, 1) for key, value in rows.items()}
     loss_before = model.loss(repeated, torch.Generator().manual_seed(866)).item()

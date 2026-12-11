@@ -11,7 +11,7 @@ import torch
 from datasets.trace_generate import REFERENCE_SWINGS
 from envs.config import RUNS_DIR, config
 from envs.rope_env import RopeEnv, RopeScales
-from envs.trajectory import goal_error, split_goal
+from envs.trajectory import goal_error, goal_point
 from models.policy import load_policy
 from scripts.evaluate import DEFAULT_CFM, _start, physics_overrides
 from scripts.solve import solve_global_cfm
@@ -22,7 +22,7 @@ MANUAL_ACTION = REFERENCE_SWINGS[0]
 
 
 def replay(env, goal, actions, out, label):
-    pos, _ = split_goal(goal)
+    pos = goal_point(goal)
     frames = []
     options = mj.MjvOption()
     options.geomgroup[3] = 0
@@ -67,7 +67,7 @@ def replay(env, goal, actions, out, label):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--goal", nargs="+", type=float, help="3D position or 5D (pos + cos, sin)")
+    parser.add_argument("--goal", nargs=3, type=float, help="3D goal position")
     parser.add_argument("--physics", default="A", choices=["A", "tip_2g", "length_090"])
     parser.add_argument("--part", choices=("1", "manual"), default="1")
     parser.add_argument("--run", type=Path, default=DEFAULT_CFM)

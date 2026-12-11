@@ -1,4 +1,4 @@
-"""Spatial splits and held-out 4D workspace goal pools inside the 30-deg cone."""
+"""Spatial splits and held-out 3D workspace goal pools inside the 30-deg cone."""
 
 import argparse
 from pathlib import Path
@@ -63,14 +63,14 @@ class RolloutIndex:
 
 
 def build_cone_goals(count, split, settings, rng):
-    """Sample spatially distinct 4D goals inside the 30-deg cone and ``split`` region."""
+    """Sample spatially distinct 3D goals inside the 30-deg cone and ``split`` region."""
     env_cfg = config("env")
     selected = []
     while len(selected) < count:
-        _, _, _, goals_4d = sample_workspace_goals(max(count * 8, 512), rng, env_cfg)
-        mask = region_mask(goals_4d[:, :3], split, settings)
-        for goal in goals_4d[mask]:
-            if all(np.linalg.norm(goal[:3] - prior[:3]) >= settings["voxel"] for prior in selected):
+        goals = sample_workspace_goals(max(count * 8, 512), rng, env_cfg)
+        mask = region_mask(goals, split, settings)
+        for goal in goals[mask]:
+            if all(np.linalg.norm(goal - prior) >= settings["voxel"] for prior in selected):
                 selected.append(goal)
                 if len(selected) == count:
                     break
@@ -89,7 +89,7 @@ def main():
     out = args.out or DATA_DIR / ("workspace.npz" if args.split == "test" else "workspace_val.npz")
     out.parent.mkdir(parents=True, exist_ok=True)
     np.savez_compressed(out, split=args.split, goals=goals)
-    print(f"{len(goals)} held-out 4D {args.split} goals saved to {out}", flush=True)
+    print(f"{len(goals)} held-out 3D {args.split} goals saved to {out}", flush=True)
 
 
 if __name__ == "__main__":

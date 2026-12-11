@@ -4,7 +4,7 @@ import numpy as np
 import pytest
 
 from envs.config import config
-from envs.trajectory import ActionSpace, direction_from_2d
+from envs.trajectory import ActionSpace
 from scripts.solve import solve_global_cfm
 from scripts.trajectory_planner import TrajectoryPlanner, rope_curvature
 
@@ -56,24 +56,22 @@ def test_speed_cost_penalizes_slow_pendulum_and_favors_dynamic_whip():
     assert not c_slow["accepted"] and c_fast["accepted"]
 
 
-def test_cost_has_four_named_terms_and_direction_alignment():
+def test_cost_has_four_named_terms():
     space = ActionSpace(5)
     env = SimpleNamespace(space=space)
     planner = TrajectoryPlanner(env, config("train")["initial_cfm"]["planning"])
     pos = np.array([0.0, 2.0, 1.7])
-    d2_up = np.array([1.0, 0.0])
-    d3_up = direction_from_2d(pos, d2_up)
     aligned = {
         "valid": True,
         "times": np.array([0.0, 0.01]),
-        "tip_trajectory": np.array([pos - 0.02 * d3_up, pos]),
+        "tip_trajectory": np.array([pos - 0.02 * np.array([0.0, 1.0, 0.0]), pos]),
         "joint_trajectory": np.tile(space.home, (2, 1)),
         "collision": np.array([False, False, False]),
         "rope_trajectory": np.tile([[0., 0, 0], [0.05, 0, 0], [0.10, 0, 0]], (2, 1, 1)),
     }
-    opposed = dict(aligned, tip_trajectory=np.array([pos + 0.02 * d3_up, pos]))
-    s_ok = planner.cost(aligned, np.r_[pos, d2_up], 0.05)
-    s_bad = planner.cost(opposed, np.r_[pos, d2_up], 0.05)
+    missed = dict(aligned, tip_trajectory=np.array([pos + [0.3, 0.0, 0.0], pos + [0.3, 0.0, 0.0]]))
+    s_ok = planner.cost(aligned, pos, 0.05)
+    s_bad = planner.cost(missed, pos, 0.05)
     assert {"target_cost", "speed_cost", "limit_cost", "curvature_cost"} <= set(s_ok)
     assert s_ok["cost"] == pytest.approx(
         s_ok["target_cost"] + s_ok["speed_cost"] + s_ok["limit_cost"] + s_ok["curvature_cost"])

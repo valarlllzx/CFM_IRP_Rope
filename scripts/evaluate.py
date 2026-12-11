@@ -1,4 +1,4 @@
-"""Evaluate Part 1 (single-shot SR@1) on held-out 4D and 3D workspace goals."""
+"""Evaluate Part 1 (single-shot SR@1) on held-out 3D workspace goals."""
 
 import argparse
 from concurrent.futures import ProcessPoolExecutor
@@ -14,7 +14,6 @@ import torch
 from datasets.build_workspace import RolloutIndex
 from envs.config import DATA_DIR, RUNS_DIR, config
 from envs.rope_env import RopeEnv, RopeScales
-from envs.trajectory import split_goal
 from models.policy import load_policy
 from scripts.solve import solve_global_cfm
 from scripts.trajectory_planner import TrajectoryPlanner
@@ -78,10 +77,9 @@ DEFAULT_CFM = RUNS_DIR / "global_cfm_dense"
 
 
 def _worker(task):
-    directory, seed, name, index, goal, methods, planning_physics, goal_mode = task
+    directory, seed, name, index, goal, methods, planning_physics = task
     env = _env(name)
-    pos, dir_2d = split_goal(goal)
-    eval_dir = dir_2d if goal_mode == "4d" else None
+    pos = np.asarray(goal, dtype=float)
     histories = {}
     if any(m in methods for m in PART1):
         policy = _model(Path(directory) / "checkpoint.pt")
@@ -97,44 +95,31 @@ def _worker(task):
             histories[method] = solve_global_cfm(
                 env, pos, policy, seed=seed, steps=_TRAIN["initial_cfm"]["euler_steps"],
                 proposals=_TRAIN["initial_cfm"]["max_proposals"], threshold=_DATA["threshold"],
-                direction=eval_dir,
                 **({"first_valid": True} if method == "initial" else options))
     return {"seed": seed, "physics": name, "goal_id": index, "goal": np.asarray(goal).tolist(),
-            "goal_mode": goal_mode, "methods": histories}
+            "methods": histories}
 
 
 def _json(value):
     return value.tolist() if isinstance(value, np.ndarray) else value
 
 
-def _summarize(present, goal_mode):
+def _summarize(present):
     best = [min(errors) for trial in present
             if (errors := [row["error"] for row in trial if row.get("error") is not None])]
-    angles = [trial[0]["angle_error_deg"] for trial in present if trial[0].get("angle_error_deg") is not None]
-    speeds = [trial[0]["speed_along_m_s"] for trial in present if trial[0].get("speed_along_m_s") is not None]
     curvs = [p["curvature_m_inv"] for trial in present
              if (p := trial[0].get("planned")) and p.get("curvature_m_inv") is not None]
     sr5 = float(np.mean([trial[0].get("success", False) for trial in present]))
     sr5_pos = float(np.mean([trial[0].get("pos_success", trial[0].get("success", False)) for trial in present]))
-    if goal_mode == "4d":
-        sr10 = float(np.mean([
-            (trial[0].get("error") is not None and trial[0]["error"] <= 0.10
-             and trial[0].get("angle_error_deg", 180.0) <= 10.0
-             and trial[0].get("speed_along_m_s", 0.0) >= 1.0)
-            for trial in present
-        ]))
-    else:
-        sr10 = float(np.mean([
-            (trial[0].get("error") is not None and trial[0]["error"] <= 0.10)
-            for trial in present
-        ]))
+    sr10 = float(np.mean([
+        (trial[0].get("error") is not None and trial[0]["error"] <= 0.10)
+        for trial in present
+    ]))
     return {
         "sr1": sr5,
         "sr_pos_5cm": sr5_pos,
         "sr_10cm": sr10,
         "mean_best_cm": 100 * float(np.mean(best)) if best else None,
-        "mean_angle_deg": float(np.mean(angles)) if angles else None,
-        "mean_speed_m_s": float(np.mean(speeds)) if speeds else None,
         "mean_curvature_m_inv": float(np.mean(curvs)) if curvs else None,
         "planning_rollouts": sum(t[0]["planning_rollouts"] for t in present),
         "executions": sum(bool(t[0]["executed"]) for t in present),
@@ -146,8 +131,6 @@ def main():
     parser.add_argument("--runs", type=Path, default=RUNS_DIR)
     parser.add_argument("--model-dir", type=Path, help="Part 1 checkpoint folder (default global_cfm_dense under --runs)")
     parser.add_argument("--planning-physics", choices=("nominal", "matched"), default="nominal")
-    parser.add_argument("--goal-mode", choices=("4d", "3d"), default="4d",
-                        help="4d evaluates position + arrival direction; 3d evaluates position only")
     parser.add_argument("--first-valid-baseline", action="store_true")
     parser.add_argument("--workspace", type=Path, default=DATA_DIR / "workspace.npz")
     parser.add_argument("--out", type=Path, default=RUNS_DIR / "evaluation")
@@ -170,7 +153,7 @@ def main():
         methods = []
         print(f"skipping Part 1: no checkpoint at {model_dir}", flush=True)
     uses_planner = "initial_simulation" in methods
-    report = {"threshold_m": _DATA["threshold"], "goal_mode": args.goal_mode,
+    report = {"threshold_m": _DATA["threshold"],
               "goals": len(goals), "methods": methods, "physics": args.physics,
               "seed": args.seed, "model_dir": str(model_dir),
               "planning_physics": args.planning_physics if uses_planner else None,
@@ -179,11 +162,10 @@ def main():
     start = perf_counter()
     with ProcessPoolExecutor(max_workers=args.workers, initializer=_start) as pool:
         for name in args.physics:
-            jobs = [(str(model_dir), args.seed, name, i, goal, methods, args.planning_physics, args.goal_mode)
+            jobs = [(str(model_dir), args.seed, name, i, goal, methods, args.planning_physics)
                     for i, goal in enumerate(goals)]
             rows = list(pool.map(_worker, jobs, chunksize=2))
-            summary = {method: _summarize([r["methods"][method] for r in rows if method in r["methods"]],
-                                          args.goal_mode)
+            summary = {method: _summarize([r["methods"][method] for r in rows if method in r["methods"]])
                        for method in methods}
             report["by_physics"][name] = summary
             print(name, {m: summary[m]["sr1"] for m in methods}, flush=True)

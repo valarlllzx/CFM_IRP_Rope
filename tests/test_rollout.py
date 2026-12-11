@@ -31,21 +31,6 @@ def test_swing_and_virtual_goal():
     assert not env.execute(np.zeros(21))["executed"]
 
 
-def test_obstacles_are_optional_and_collide():
-    plain = RopeEnv()
-    action = plain.space.sample(np.random.default_rng(11))
-    reference = plain.execute(action)
-    assert reference["valid"]
-    tip = reference["tip_trajectory"]
-    farthest = np.argmax(np.linalg.norm(tip[:, :2] - tip[0, :2], axis=1))
-    blocked = RopeEnv(obstacles=iter([(0.05, tip[farthest])]))
-    assert blocked.model.ngeom == plain.model.ngeom + 1
-    result = blocked.execute(action, collision_substeps=True)
-    assert result["valid"] and result["collision"][1]
-    assert result["obstacle_collision"]
-    assert result["first_obstacle_contact_s"] is not None
-
-
 def test_short_rope_with_tip_payload():
     env = RopeEnv(settings_overrides={"length": 0.90, "links": 24, "tip_mass": 0.002})
     assert np.isclose(env.model.body_mass[env.body_ids].sum(), env.settings["mass"] + 0.002)

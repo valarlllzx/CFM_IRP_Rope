@@ -1,7 +1,6 @@
 seed: 751
 # Success threshold: a swing succeeds when the closest tip approach is <= this.
 threshold: 0.05
-angle_threshold_deg: 10.0
 # Spatial-split boundary margin, kept independent of the success threshold.
 split_margin: 0.01
 voxel: 0.05

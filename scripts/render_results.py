@@ -2,7 +2,7 @@
 
 Reads ``*_trials.json.gz`` from an evaluation output directory and replays the
 exact action recorded for each goal, displaying the wall-mounted UR5e, 0.65 m
-stick, flexible 1.0 m rope, tip trail, and 4D target + arrival direction.
+stick, flexible 1.0 m rope, tip trail, and 3D target.
 """
 
 import argparse
@@ -16,7 +16,7 @@ from PIL import Image, ImageDraw, ImageFont
 
 from envs.config import RUNS_DIR, config
 from envs.rope_env import RopeEnv, RopeScales
-from envs.trajectory import direction_from_2d, split_goal
+from envs.trajectory import goal_point
 from scripts.evaluate import physics_overrides
 from scripts.trajectory_planner import rope_curvature
 
@@ -67,8 +67,7 @@ def project(point, lookat, forward, up, distance, width, height, fovy):
 
 
 def render_swing(env, goal, action, header, footer, threshold, width, height, stride=3):
-    pos, dir_2d = split_goal(goal)
-    dir_3d = direction_from_2d(pos, dir_2d) if dir_2d is not None else None
+    pos = goal_point(goal)
     frames = []
     options = mj.MjvOption()
     options.geomgroup[3] = 0
@@ -115,12 +114,6 @@ def render_swing(env, goal, action, header, footer, threshold, width, height, st
             if goal_pixel is not None:
                 gx, gy = goal_pixel
                 draw.ellipse((gx - 9, gy - 9, gx + 9, gy + 9), outline=(90, 255, 140, 255), width=2)
-                if dir_3d is not None:
-                    tip_pixel = pixel(pos + 0.22 * dir_3d, glcam)
-                    if tip_pixel is not None:
-                        draw.line([(gx, gy), tip_pixel], fill=(90, 255, 140, 255), width=3)
-                        draw.ellipse((tip_pixel[0] - 3, tip_pixel[1] - 3,
-                                      tip_pixel[0] + 3, tip_pixel[1] + 3), fill=(90, 255, 140, 255))
             draw.rounded_rectangle((10, 10, 560, 42), radius=6, fill=(10, 18, 26, 215))
             draw.text((18, 14), header, font=small, fill="white")
             draw.rounded_rectangle((10, 48, 560, 80), radius=6, fill=(10, 18, 26, 215))
@@ -179,10 +172,8 @@ def main():
         for error, goal_id, row in chosen:
             first = row["methods"][args.method][0]
             goal = np.asarray(row["goal"])
-            ang = first.get("angle_error_deg", 0.0)
-            spd = first.get("speed_along_m_s", 0.0)
-            header = f"{name}  |  goal {goal_id}  |  4D CFM + TRACE planner"
-            footer = f"dist {100*error:4.1f} cm  |  ang {ang:4.1f} deg  |  v {spd:4.2f} m/s  |  t={{time:.2f}}s"
+            header = f"{name}  |  goal {goal_id}  |  CFM + TRACE planner"
+            footer = f"dist {100*error:4.1f} cm  |  t={{time:.2f}}s"
             frames, measured = render_swing(
                 env, goal, np.asarray(first["action"]), header, footer,
                 threshold, args.width, args.height)

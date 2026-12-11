@@ -1,4 +1,4 @@
-"""Action space (4 evenly timed waypoints x 5 joints + duration = 21-D) and 4D goal geometry."""
+"""Action space (4 evenly timed waypoints x 5 joints + duration = 21-D) and 3D goal geometry."""
 
 import numpy as np
 from scipy.interpolate import CubicSpline
@@ -156,7 +156,7 @@ def workspace_cone_mask(points, env_settings=None):
 
 
 def sample_workspace_goals(count, rng, env_settings=None):
-    """Uniformly sample 4D workspace goals (position + arrival angle) in the cone."""
+    """Uniformly sample 3D workspace goals inside the cone."""
     settings = env_settings or config("env")
     ws = settings["workspace"]
     base = np.asarray(settings["base_pos"], dtype=float)
@@ -174,66 +174,19 @@ def sample_workspace_goals(count, rng, env_settings=None):
         ])
         valid = pts[workspace_cone_mask(pts, settings)]
         positions.extend(valid[:count - len(positions)])
-    positions = np.asarray(positions[:count], dtype=np.float32)
-    angles = rng.uniform(-np.pi, np.pi, count).astype(np.float32)
-    dir_2d = np.column_stack([np.cos(angles), np.sin(angles)]).astype(np.float32)
-    goals_4d = np.hstack([positions, dir_2d]).astype(np.float32)
-    return positions, angles, dir_2d, goals_4d
+    return np.asarray(positions[:count], dtype=np.float32)
 
 
-def sphere_tangent_basis(point, base_pos=None):
-    """Orthonormal basis (r_hat, u_up, u_right) on the arm-centered sphere at ``point``."""
-    base = np.asarray(config("env")["base_pos"] if base_pos is None else base_pos, dtype=float)
-    rel = np.asarray(point, dtype=float) - base
-    norm = float(np.linalg.norm(rel))
-    r_hat = rel / max(norm, 1e-8)
-    up_world = np.array([0.0, 0.0, 1.0])
-    u_up = up_world - np.dot(up_world, r_hat) * r_hat
-    up_norm = float(np.linalg.norm(u_up))
-    if up_norm < 1e-6:
-        u_up = np.array([0.0, 1.0, 0.0]) - r_hat[1] * r_hat
-        up_norm = float(np.linalg.norm(u_up))
-    u_up /= up_norm
-    u_right = np.cross(r_hat, u_up)
-    u_right /= max(float(np.linalg.norm(u_right)), 1e-8)
-    return r_hat, u_up, u_right
-
-
-def project_arrival(velocity, point, base_pos=None):
-    """Project tip velocity onto the sphere tangent plane at ``point``."""
-    r_hat, u_up, u_right = sphere_tangent_basis(point, base_pos)
-    vel = np.asarray(velocity, dtype=float)
-    v_tan = vel - np.dot(vel, r_hat) * r_hat
-    speed = float(np.linalg.norm(v_tan))
-    if speed < 1e-9:
-        return np.array([1.0, 0.0]), u_up.copy(), 0.0
-    dir_3d = v_tan / speed
-    dir_2d = np.array([float(np.dot(dir_3d, u_up)), float(np.dot(dir_3d, u_right))])
-    return dir_2d, dir_3d, speed
-
-
-def direction_from_2d(point, dir_2d, base_pos=None):
-    """Convert 2D arrival direction (cos theta, sin theta) at ``point`` to a 3D tangent vector."""
-    _, u_up, u_right = sphere_tangent_basis(point, base_pos)
-    c, s = float(dir_2d[0]), float(dir_2d[1])
-    norm = float(np.hypot(c, s))
-    if norm < 1e-9:
-        return u_up.copy()
-    return (c * u_up + s * u_right) / norm
-
-
-def split_goal(goal):
-    """Accept either 3D position or 5D (pos + cos, sin) goal vector."""
+def goal_point(goal):
+    """Return a 3D goal point, rejecting anything wider."""
     arr = np.asarray(goal, dtype=float)
-    if arr.shape == (5,):
-        return arr[:3], arr[3:]
-    if arr.shape == (3,):
-        return arr, None
-    raise ValueError(f"expected 3D or 5D goal, got shape {arr.shape}")
+    if arr.shape != (3,):
+        raise ValueError(f"expected 3D goal, got shape {arr.shape}")
+    return arr
 
 
 def goal_error(trajectory, goal):
-    pos, _ = split_goal(goal)
+    pos = goal_point(goal)
     difference = pos - trajectory
     squared = np.einsum("ij,ij->i", difference, difference)
     nearest = squared.argmin()
@@ -242,7 +195,7 @@ def goal_error(trajectory, goal):
 
 def nearest_frame(trajectory, goal):
     """Index and distance of the closest recorded tip position."""
-    pos, _ = split_goal(goal)
+    pos = goal_point(goal)
     difference = pos - np.asarray(trajectory)
     distance = np.linalg.norm(difference, axis=-1)
     frame = int(distance.argmin())
@@ -276,42 +229,18 @@ def lift_action(action, active_joints, home):
     return np.r_[np.column_stack((points, wrist)).ravel(), action[-3:]]
 
 
-def measure(result, goal, threshold=0.05, direction=None, *,
-            angle_threshold_deg=10.0, min_speed_m_s=1.0, base_pos=None):
-    """Score one rollout for 3D position or 4D (position + arrival direction)."""
-    pos, goal_dir = split_goal(goal)
-    if direction is None:
-        direction = goal_dir
+def measure(result, goal, threshold=0.05):
+    """Score one rollout by the closest tip approach to the 3D goal point."""
+    pos = goal_point(goal)
     tip = result["tip_trajectory"]
     times = result["times"]
     frame, distance = nearest_frame(tip, pos)
     period = float(times[1] - times[0])
     vel_vec = (tip[frame] - tip[max(frame - 1, 0)]) / period
     speed = float(np.linalg.norm(vel_vec))
-    angle_error_deg = 0.0
-    speed_along = speed
     pos_hit = distance <= threshold
-    if direction is not None:
-        dir_arr = np.asarray(direction, dtype=float)
-        if dir_arr.shape == (2,):
-            target_dir_3d = direction_from_2d(pos, dir_arr, base_pos)
-        elif dir_arr.shape == (3,):
-            n = float(np.linalg.norm(dir_arr))
-            target_dir_3d = dir_arr / max(n, 1e-8)
-        else:
-            raise ValueError(f"expected 2D or 3D direction, got shape {dir_arr.shape}")
-        _, proj_3d, proj_speed = project_arrival(vel_vec, pos, base_pos)
-        if proj_speed > 1e-6:
-            cos_err = float(np.clip(np.dot(proj_3d, target_dir_3d), -1.0, 1.0))
-            angle_error_deg = float(np.degrees(np.arccos(cos_err)))
-        else:
-            angle_error_deg = 180.0
-        speed_along = float(np.dot(vel_vec, target_dir_3d))
-        success = bool(pos_hit and angle_error_deg <= angle_threshold_deg and speed_along >= min_speed_m_s)
-    else:
-        success = bool(pos_hit)
     return {
-        "success": success,
+        "success": bool(pos_hit),
         "pos_success": bool(pos_hit),
         "cost": distance,
         "distance_m": distance,
@@ -320,6 +249,4 @@ def measure(result, goal, threshold=0.05, direction=None, *,
         "phase": float(times[frame] / times[-1]),
         "velocity": vel_vec,
         "speed_m_s": speed,
-        "angle_error_deg": angle_error_deg,
-        "speed_along_m_s": speed_along,
     }

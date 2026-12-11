@@ -45,11 +45,15 @@ def propose(model, normalizer, goal, generator, steps, count):
     return normalizer.decode_action(sample).numpy()
 
 
+_FLOW_KEYS = ("blocks", "goal_bands", "solver", "time_logit_mean",
+              "condition_dropout", "guidance", "temperature")
+
+
 def load_cfm(path):
     checkpoint = torch.load(path, map_location="cpu", weights_only=False)
-    options = checkpoint.get("flow", dict(blocks=3, goal_bands=0, solver="euler", time_logit_mean=None))
-    model = InitialCFM(checkpoint["width"], checkpoint.get("action_dim", 12),
-                       checkpoint.get("obstacle_dim", 0), **options)
+    stored = checkpoint.get("flow", {})
+    options = {key: stored[key] for key in _FLOW_KEYS if key in stored}
+    model = InitialCFM(checkpoint["width"], checkpoint.get("action_dim", 12), **options)
     model.load_state_dict(checkpoint["weights"])
     return model.eval(), Normalizer(checkpoint["normalizer"])
 

@@ -33,10 +33,11 @@ def main():
                 frames = labels["frame"][:]
                 offsets = trace["offsets"][:]
                 assert np.all((frames >= 0) & (frames < offsets[ids + 1] - offsets[ids]))
-                assert region_mask(goals[:, :3], split, settings).all()
-                assert workspace_cone_mask(goals[:, :3], env_cfg).all()
+                assert goals.shape[1] == 3
+                assert region_mask(goals, split, settings).all()
+                assert workspace_cone_mask(goals, env_cfg).all()
                 np.testing.assert_array_equal(trace["action"][:][ids], actions)
-                np.testing.assert_array_equal(trace["rope_nodes"][:, -1][offsets[ids] + frames], goals[:, :3])
+                np.testing.assert_array_equal(trace["rope_nodes"][:, -1][offsets[ids] + frames], goals)
                 keys = {row.tobytes() for row in trace["action"][:]}
                 if split == "train":
                     seen_actions.update(keys)
@@ -52,8 +53,9 @@ def main():
                 }
     with np.load(DATA_DIR / "workspace.npz") as workspace:
         goals = workspace["goals"]
-        assert region_mask(goals[:, :3], "test", settings).all()
-        assert workspace_cone_mask(goals[:, :3], env_cfg).all()
+        assert goals.shape[1] == 3
+        assert region_mask(goals, "test", settings).all()
+        assert workspace_cone_mask(goals, env_cfg).all()
         audit["tests"] = {"goals": len(goals), "goal_dim": int(goals.shape[1])}
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text(json.dumps(audit, indent=2), encoding="utf-8")

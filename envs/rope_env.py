@@ -10,7 +10,6 @@ from scipy.spatial.transform import Rotation
 
 from envs.config import ROOT, config
 from envs.flex_rope import BAD_WARNINGS, add_rope_chain, apply_cross_flow_drag, drag_coefficient
-from envs.obstacles import ObstacleSpec
 from envs.robot_controller import JOINTS, RobotController
 from envs.trajectory import ActionSpace, resample
 
@@ -28,7 +27,7 @@ def _values(values):
     return " ".join(str(value) for value in values)
 
 
-def build_model(settings, scales, visual=False, active_joints=5, obstacles=()):
+def build_model(settings, scales, visual=False, active_joints=5):
     root = ET.parse(ROOT / "assets/scene.xml").getroot()
     arm = ET.parse(ROOT / "assets/ur5e/ur5e.xml").getroot()
     arm.find("compiler").set("meshdir", (ROOT / "assets/ur5e/assets").as_posix())
@@ -50,10 +49,6 @@ def build_model(settings, scales, visual=False, active_joints=5, obstacles=()):
         ET.SubElement(root.find("worldbody"), "geom", name="pedestal", type="cylinder",
                       size=f"0.105 {height}", pos=f"0 0 {height}",
                       rgba="0.29 0.33 0.38 1", contype="0", conaffinity="0")
-    # Part 1 / obstacle scenes: support legacy (radius, pos) tuples and ObstacleSpec/dict entries.
-    for index, obstacle in enumerate(obstacles):
-        spec = ObstacleSpec.from_entry(obstacle)
-        ET.SubElement(root.find("worldbody"), "geom", **spec.to_mj_attrib(index))
     root.find("option").attrib.update(timestep=str(settings["dt"]), gravity=f'0 0 -{settings["gravity"]}')
     for body in base.iter("body"):
         body.set("gravcomp", "1")
@@ -113,15 +108,13 @@ def build_model(settings, scales, visual=False, active_joints=5, obstacles=()):
 
 
 class RopeEnv:
-    def __init__(self, scales=RopeScales(), visual=False, *, settings_overrides=None, active_joints=None,
-                 obstacles=()):
+    def __init__(self, scales=RopeScales(), visual=False, *, settings_overrides=None, active_joints=None):
         self.settings = config("env") | (settings_overrides or {})
         if active_joints is None:
             active_joints = config("train").get("active_joints", 5)
         self.scales = scales
-        self.obstacles = tuple(obstacles)
         self.space = ActionSpace(active_joints)
-        self.model = build_model(self.settings, scales, visual, active_joints, self.obstacles)
+        self.model = build_model(self.settings, scales, visual, active_joints)
         self.data = mj.MjData(self.model)
         self.robot = RobotController(self.model, self.settings["home"], active_joints)
         self.dt = self.settings["dt"]
@@ -140,15 +133,7 @@ class RopeEnv:
         self.tcp_id = self.model.site("tcp").id
         self.ground_id = self.model.geom("ground").id
         self.wall_id = mj.mj_name2id(self.model, mj.mjtObj.mjOBJ_GEOM, "wall")
-        self.obstacle_ids = np.array(
-            [mj.mj_name2id(self.model, mj.mjtObj.mjOBJ_GEOM, f"obstacle_{i}")
-             for i in range(len(self.obstacles))],
-            dtype=int,
-        )
         self.robot_geom_ids = self._find_robot_geom_ids()
-        self._obs_geom_mask = np.zeros(self.model.ngeom + 1, dtype=bool)
-        if len(self.obstacle_ids):
-            self._obs_geom_mask[self.obstacle_ids] = True
         self._robot_geom_mask = np.zeros(self.model.ngeom + 1, dtype=bool)
         if len(self.robot_geom_ids):
             self._robot_geom_mask[self.robot_geom_ids] = True
@@ -230,20 +215,6 @@ class RopeEnv:
                          (mixed & ~ground).any() or bool((wall & ~mixed).any()),
                          (first & second).any()])
 
-    def _obstacle_contacts(self):
-        """Return (rope_hit_obstacle, arm_hit_obstacle) booleans for active contacts."""
-        if not len(self.obstacle_ids) or not self.data.ncon:
-            return False, False
-        geoms = self.data.contact.geom
-        has_obs = self._obs_geom_mask[geoms].any(axis=1)
-        if not has_obs.any():
-            return False, False
-        first, second = (self.data.contact.flex == self.flex_id).T
-        rope_mixed = first ^ second
-        rope_hit = bool((has_obs & rope_mixed).any())
-        arm_hit = bool((has_obs & self._robot_geom_mask[geoms].any(axis=1)).any())
-        return rope_hit, arm_hit
-
     def _apply_cross_flow_drag(self):
         apply_cross_flow_drag(self.model, self.data, self.data.flexvert_xpos[self.rope_vertices],
                               self.body_ids, self._drag_k)
@@ -252,8 +223,7 @@ class RopeEnv:
                 record_collision=True, record_rope=False, collision_substeps=False):
         result = {"action": np.asarray(action), "valid": False,
                   "physical_params": asdict(self.scales), "collision": [False, False, False],
-                  "obstacle_collision": False, "arm_obstacle_collision": False,
-                  "first_obstacle_contact_s": None, "tracking_error": None}
+                  "tracking_error": None}
         try:
             spline = self.space.plan(action)
         except ValueError as error:
@@ -287,28 +257,16 @@ class RopeEnv:
         if on_frame is not None:
             on_frame(self.data, 0)
         collision = np.zeros(3, dtype=bool)
-        obs_hit = False
-        arm_obs_hit = False
-        first_obs_time = None
 
         def check_contacts():
-            nonlocal obs_hit, arm_obs_hit, first_obs_time
             if not self.data.ncon:
                 return
             if record_collision:
                 collision[:] |= self._rope_contacts()
-            if len(self.obstacle_ids):
-                r_obs, a_obs = self._obstacle_contacts()
-                if r_obs:
-                    obs_hit = True
-                    if first_obs_time is None:
-                        first_obs_time = float(self.data.time)
-                if a_obs:
-                    arm_obs_hit = True
 
         if collision_substeps:
             check_contacts()
-        check_substeps = collision_substeps and (record_collision or len(self.obstacle_ids))
+        check_substeps = collision_substeps and record_collision
         for tick, (desired, velocity) in enumerate(zip(commands[1:], velocities[1:]), start=1):
             self.robot.command(self.data, desired, velocity)
             if self._drag_k > 0 or check_substeps:
@@ -336,8 +294,6 @@ class RopeEnv:
         result.update(valid=True, executed=True, duration=duration, times=times,
                       tip_trajectory=tip, tip64=resample(times, tip),
                       joint_trajectory=joints, command_trajectory=commands, collision=collision,
-                      obstacle_collision=obs_hit, arm_obstacle_collision=arm_obs_hit,
-                      first_obstacle_contact_s=first_obs_time,
                       tracking_error=float(np.max(np.abs(joints[:, :self.space.active_joints] - commands))))
         if record_full or record_rope:
             result["rope_trajectory"] = rope

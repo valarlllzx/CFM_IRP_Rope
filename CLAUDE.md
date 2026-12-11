@@ -38,19 +38,19 @@ See `README.md` for raw collection and label mining before training. `scripts.ev
 
 ### `envs/` — shared core
 
-- `rope_env.py`: assembles scene.xml + ur5e.xml + rope.xml at runtime. `RopeEnv.execute(action)` runs one swing. The settled state is snapshotted once in `__init__` and restored by `reset(goal)`, which writes the goal into `mocap_pos[0]`; determinism is a tested invariant. `obstacles=((radius, xyz), ...)` injects sphere geoms (the reserved obstacle slot); `execute(..., record_collision=False)` skips contact bookkeeping for training-data collection.
+- `rope_env.py`: assembles scene.xml + ur5e.xml + rope.xml at runtime. `RopeEnv.execute(action)` runs one swing. The settled state is snapshotted once in `__init__` and restored by `reset(goal)`, which writes the goal into `mocap_pos[0]`; determinism is a tested invariant. `execute(..., record_collision=False)` skips contact bookkeeping for training-data collection.
 - `trajectory.py`: the action contract. An action is **3 joint-angle waypoints (row-major, `3 × active_joints`) followed by 3 segment durations** — 12-D for 3 active joints, 18-D for 5. `plan()` builds a clamped cubic spline from `home` and rejects position/velocity/acceleration violations, including at interior extrema. Also holds the shared scoring helpers `measure()`, `nearest_frame()`, `goal_error()` and `resample(..., 64)`.
 - `kinematics.py` (FK + bounded IK), `robot_controller.py` (`JOINTS` order, ctrl writing), `config.py` (the single YAML loader).
 
 ### `models/`
 
 - `flow_matching.py`: `ConditionalFlow` base plus `VelocityField` — Fourier time embedding + AdaLN residual blocks. The Fourier embedding exists because a scalar time embedding under-resolved `t → 1`, and a ~0.01 rad endpoint jitter is enough to miss the target.
-- `initial_cfm.py`: conditions on the 3-D goal; `obstacle_dim` reserves an environment-conditioning slot (0 by default, so the deployed model is goal-only).
+- `initial_cfm.py`: conditions on the 3-D goal point only.
 - `policy.py`: `load_policy` (loads an `InitialCFM` checkpoint with its architecture metadata).
 
 ### `scripts/`
 
-- `solve.py`: `solve_global_cfm` (one action, no history) and the shared `plans`/`feasible` helpers. `trajectory_planner.py`: the selector — replays feasible candidates in its own `RopeEnv` and ranks by `J = L_target + L_spd + L_lim + L_curv` (weights in `train.yaml:initial_cfm.planning`; zeroing the three auxiliary weights restores pure distance ranking). `L_target` = closest approach / threshold plus an optional direction term; `L_spd` = squared RMS tip acceleration; `L_lim` = squared ramps on joint position and joint velocity margins; `L_curv` = squared mean rope curvature in the most bent 10% of frames.
+- `solve.py`: `solve_global_cfm` (one action, no history) and the shared `plans`/`feasible` helpers. `trajectory_planner.py`: the selector — replays feasible candidates in its own `RopeEnv` and ranks by `J = L_target + L_spd + L_lim + L_curv` (weights in `train.yaml:initial_cfm.planning`). `L_target` = closest approach / threshold; `L_spd` = arrival-speed shortfall; `L_lim` = squared ramps on joint position and joint velocity margins; `L_curv` = squared mean rope curvature in the most bent 10% of frames.
 - `train_common.py` / `train_initial.py`: CFM training.
 - `evaluate.py`: SR@1 over `A`, `tip_2g`, `length_090`.
 - `benchmark_sim.py`, `audit_data.py`, `demo.py`, `check_overfit.py`.
@@ -71,14 +71,14 @@ See `README.md` for raw collection and label mining before training. `scripts.ev
 - **Spatial splits are hash-based** (`region_mask`: region hash % 100 → train < 65, val 65–79, test ≥ 80). Don't change splitting without re-running `scripts.audit_data`.
 - **Raw rollouts are variable length**: NaN-padded, with `frames` (int16) marking the valid prefix. Read a 1-D h5py dataset into a NumPy array before adding an axis — h5py rejects new axes in slices.
 - **Atomic writes**: writers stage to `*.partial.h5` / `*.tmp` then `Path.replace`. Treat anything matching `*.partial.*` as scratch.
-- **Checkpoints carry architecture metadata** (`kind, width, action_dim, obstacle_dim, normalizer, flow` = blocks/goal_bands/solver/time_logit_mean/condition_dropout/guidance/temperature). Loading validates these. A checkpoint without `flow` is a legacy Euler/no-Fourier model and `load_policy` falls back to those defaults, so old files still sample exactly as they did.
+- **Checkpoints carry architecture metadata** (`kind, width, action_dim, goal_dim, normalizer, flow` = blocks/goal_bands/solver/time_logit_mean/condition_dropout/guidance/temperature). Loading validates these. A checkpoint without `flow` is a legacy Euler/no-Fourier model and `load_policy` falls back to those defaults.
 - **TRACE labels must stay replay-verified.** `dense_trace.h5` labels come from swings re-executed with substep collision checking; a `tip64` row alone is not evidence the rope missed the arm (measured: 45% of candidates collide on replay). Do not regenerate these labels from stored trajectories without replaying.
 - **Voxel assignment is balanced, not best-of.** `build_trace_dense.write_split` sorts by how many voxels a trajectory already owns before quality, so one low-curvature swing cannot claim every cell it crosses. Removing that term collapses label diversity.
 - **Part 1 stays open loop**: `solve_global_cfm` reads only `{"goal"}` and executes exactly one action. Any history field is a contract violation. Planning rollouts run in a *separate* `RopeEnv` and are discarded; only the chosen action touches the execution environment.
 - **Part 1 planning must not use the execution env.** `solve_global_cfm` raises if `planner.env is env`. Sharing them would leave the execution env's MuJoCo state at the end of the last candidate swing.
 - Evaluation goals in `data/mujoco4/workspace.npz` come from the test rollouts. `library_start` reads only `data/mujoco4/raw/train.h5`.
 - **Selection must not consult the execution environment.** `solve_global_cfm` raises if `planner.env is env`; the planner's candidate rollouts are discarded and only the chosen action touches the execution env.
-- **The cost's four terms are dimensionless and additive.** `L_target` is in threshold units (÷ 0.05), so changing `dataset.threshold` rescales the whole ranking. `L_spd` is in units of `speed_reference_m_s2`, `L_curv` in units of `curvature_reference_m_inv`. The planner rejects a candidate whose closest approach happens below `min_tip_speed_m_s` before scoring it — a near-stationary "tap" is not a swing.
+- **The cost's four terms are additive.** `L_target` is in threshold units (÷ 0.05), so changing `dataset.threshold` rescales the whole ranking. `L_spd` uses the arrival speed relative to `min_tip_speed_m_s`; `L_curv` uses `curvature_reference_m_inv`. The acceptance gate is `max(L_target_gate, L_spd_gate, L_lim_gate) <= 1`; curvature affects ranking and TRACE search but not the gate.
 
 ## Data and artifacts (gitignored)
 

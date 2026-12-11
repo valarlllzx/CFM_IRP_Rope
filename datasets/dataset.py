@@ -13,46 +13,14 @@ class Normalizer:
     stats: dict
 
     @classmethod
-    def fit(cls, rows, goal_scale=None):
+    def fit(cls, rows):
         stats = {}
         for key, value in rows.items():
             if key in _PASSTHROUGH_KEYS:
                 continue
-            if key == "obstacle" and value.ndim == 3:
-                valid = value[..., 0] > 0.5
-                if valid.any():
-                    pooled = value[valid]
-                    mean = pooled.mean(0)
-                    std = pooled.std(0, unbiased=False).clamp_min(1e-5)
-                else:
-                    mean = torch.zeros(value.shape[-1], dtype=value.dtype, device=value.device)
-                    std = torch.ones(value.shape[-1], dtype=value.dtype, device=value.device)
-                mean = mean.clone()
-                std = std.clone()
-                # Keep valid_mask (idx 0) and allow_contact (idx 10) unscaled.
-                mean[0] = 0.0
-                std[0] = 1.0
-                if value.shape[-1] > 10:
-                    mean[10] = 0.0
-                    std[10] = 1.0
-                stats[key] = (mean, std)
-                continue
             mean = value.mean(0)
             std = value.std(0, unbiased=False).clamp_min(1e-5)
-            if key == "goal" and value.shape[-1] == 5:
-                # Keep unit-circle direction (cos theta, sin theta) unscaled in [-1, 1].
-                mean = mean.clone()
-                std = std.clone()
-                mean[3:] = 0.0
-                std[3:] = 1.0
             stats[key] = (mean, std)
-        if goal_scale is not None:
-            if not np.isfinite(goal_scale) or goal_scale <= 0:
-                raise ValueError("goal scale must be positive and finite")
-            origin = torch.zeros_like(stats["goal"][0])
-            scale = torch.ones_like(origin)
-            scale[:3] = goal_scale
-            stats["goal"] = (origin, scale)
         return cls(stats)
 
     def encode(self, rows):
@@ -62,12 +30,7 @@ class Normalizer:
                 encoded[key] = value
                 continue
             mean, std = self.stats[key]
-            if key == "obstacle" and value.ndim == 3:
-                valid = value[..., :1] > 0.5
-                scaled = (value - mean) / std
-                encoded[key] = torch.where(valid, scaled, torch.zeros_like(scaled))
-            else:
-                encoded[key] = (value - mean) / std
+            encoded[key] = (value - mean) / std
         return encoded
 
     def decode_action(self, value):

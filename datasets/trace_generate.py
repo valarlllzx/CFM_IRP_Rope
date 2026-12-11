@@ -1,7 +1,7 @@
 """Algorithm 1 TRACE data generation (Point It, Strike It Sec. IV-B1).
 
 Starts from a verified reference whip swing (g_ref, w_ref), expands across
-4D workspace cone targets (position + arrival angle) by warm-starting CEM from
+3D workspace cone targets by warm-starting CEM from
 the stored swing whose tip path passes closest to each target, refines solved
 targets in spanning-tree order, and emits hindsight-labeled M <= 1 pairs into
 ``dense_trace.h5``.
@@ -24,12 +24,7 @@ from datasets.build_workspace import build_cone_goals, cells, region_mask
 from datasets.trace_quality import execute_trace, quality
 from envs.config import DATA_DIR, config
 from envs.rope_env import RopeEnv
-from envs.trajectory import (
-    project_arrival,
-    resample,
-    sample_workspace_goals,
-    workspace_cone_mask,
-)
+from envs.trajectory import resample, workspace_cone_mask
 from scripts.trajectory_planner import TrajectoryPlanner
 
 
@@ -62,8 +57,8 @@ def _sample_seed_job(seed):
 
 
 def _cem_solve_job(job):
-    """Run warm-started CEM from ``w0`` toward 4D goal ``goal_4d``."""
-    target_idx, goal_4d, w0, seed, cem_pop, cem_gens, elite_frac, warm_scale = job
+    """Run warm-started CEM from ``w0`` toward 3D goal ``goal``."""
+    target_idx, goal, w0, seed, cem_pop, cem_gens, elite_frac, warm_scale = job
     rng = np.random.default_rng(seed)
     span = _ENV.space.maximum - _ENV.space.minimum
     threshold = _DS_CFG["threshold"]
@@ -79,10 +74,10 @@ def _cem_solve_job(job):
             act = np.r_[act[:-1], float(sp.x[-1])]
         except ValueError:
             return None
-        res = execute_trace(_ENV, act, goal_4d, collision_substeps=False)
+        res = execute_trace(_ENV, act, goal, collision_substeps=False)
         if not res["valid"]:
             return None
-        score = _PLANNER.cost(res, goal_4d, threshold)
+        score = _PLANNER.cost(res, goal, threshold)
         if not np.isfinite(score["cost"]):
             return None
         row = (score["cost"], score["accepted"], act, res, score)
@@ -92,9 +87,9 @@ def _cem_solve_job(job):
 
     scored0 = eval_action(mean)
     if best is not None and best[1]:
-        verified = execute_trace(_ENV, best[2], goal_4d)
-        vscore = _PLANNER.cost(verified, goal_4d, threshold)
-        return target_idx, goal_4d, best[2], vscore["cost"], vscore["accepted"], _pack_trace(best[2], verified, goal_4d)
+        verified = execute_trace(_ENV, best[2], goal)
+        vscore = _PLANNER.cost(verified, goal, threshold)
+        return target_idx, goal, best[2], vscore["cost"], vscore["accepted"], _pack_trace(best[2], verified, goal)
 
     for gen in range(cem_gens):
         candidates = np.clip(
@@ -117,30 +112,30 @@ def _cem_solve_job(job):
             break
 
     if best is None:
-        return target_idx, goal_4d, None, np.inf, False, None
-    verified = execute_trace(_ENV, best[2], goal_4d)
-    vscore = _PLANNER.cost(verified, goal_4d, threshold)
-    return target_idx, goal_4d, best[2], vscore["cost"], vscore["accepted"], _pack_trace(best[2], verified, goal_4d)
+        return target_idx, goal, None, np.inf, False, None
+    verified = execute_trace(_ENV, best[2], goal)
+    vscore = _PLANNER.cost(verified, goal, threshold)
+    return target_idx, goal, best[2], vscore["cost"], vscore["accepted"], _pack_trace(best[2], verified, goal)
 
 
 def _eval_candidate_job(job):
-    """Evaluate a neighbor action on target ``goal_4d`` for spanning-tree refinement."""
-    target_idx, goal_4d, action = job
+    """Evaluate a neighbor action on target ``goal`` for spanning-tree refinement."""
+    target_idx, goal, action = job
     try:
         sp = _ENV.space.plan(action)
         action = np.r_[action[:-1], float(sp.x[-1])]
     except ValueError:
         return target_idx, None, np.inf, False, None
-    res = execute_trace(_ENV, action, goal_4d)
+    res = execute_trace(_ENV, action, goal)
     if not res["valid"]:
         return target_idx, None, np.inf, False, None
-    score = _PLANNER.cost(res, goal_4d, _DS_CFG["threshold"])
+    score = _PLANNER.cost(res, goal, _DS_CFG["threshold"])
     if not np.isfinite(score["cost"]):
         return target_idx, None, np.inf, False, None
-    return target_idx, action, score["cost"], score["accepted"], _pack_trace(action, res, goal_4d)
+    return target_idx, action, score["cost"], score["accepted"], _pack_trace(action, res, goal)
 
 
-def _pack_trace(action, res, goal_4d):
+def _pack_trace(action, res, goal):
     tip = res["tip_trajectory"]
     times = res["times"]
     rope = res["rope_trajectory"]
@@ -149,7 +144,7 @@ def _pack_trace(action, res, goal_4d):
     metrics, reason = quality(res, _ENV.space, _DS_CFG)
     return {
         "action": np.asarray(action, dtype=np.float32),
-        "source_goal": np.asarray(goal_4d, dtype=np.float32),
+        "source_goal": np.asarray(goal, dtype=np.float32),
         "tip": tip.astype(np.float32),
         "vel": vel.astype(np.float32),
         "rope": rope.astype(np.float32),
@@ -168,7 +163,6 @@ class SwingArchive:
         self.swings = []      # list of packed trace dicts
         self.seen_actions = set()
         self.pts = []         # [N_pts, 3]
-        self.dirs = []        # [N_pts, 2]
         self.swing_ids = []   # [N_pts]
         self.tree = None
 
@@ -194,11 +188,8 @@ class SwingArchive:
         sid = len(self.swings)
         self.swings.append(trace)
         for f in frames:
-            d2, _, proj_spd = project_arrival(vel[f], tip[f], self.env_cfg["base_pos"])
-            if proj_spd >= max(self.ds_cfg["min_tip_speed"], 1.2):
-                self.pts.append(tip[f])
-                self.dirs.append(d2)
-                self.swing_ids.append(sid)
+            self.pts.append(tip[f])
+            self.swing_ids.append(sid)
         return True
 
     def rebuild_index(self):
@@ -206,22 +197,18 @@ class SwingArchive:
             self.tree = None
             return
         self.pts_arr = np.asarray(self.pts, dtype=float)
-        self.dirs_arr = np.asarray(self.dirs, dtype=float)
         self.sid_arr = np.asarray(self.swing_ids, dtype=np.int64)
         self.tree = cKDTree(self.pts_arr)
 
-    def closest_action(self, goal_4d):
+    def closest_action(self, goal):
         if self.tree is None:
             return self.swings[0]["action"]
-        pos, d_target = goal_4d[:3], goal_4d[3:]
+        pos = np.asarray(goal, dtype=float)[:3]
         k = min(48, len(self.pts_arr))
         dists, idxs = self.tree.query(pos, k=k)
         dists = np.atleast_1d(dists)
         idxs = np.atleast_1d(idxs)
-        cos_sim = np.clip((self.dirs_arr[idxs] * d_target).sum(axis=1), -1.0, 1.0)
-        # Prefer closest tip path with matching arrival direction.
-        score = dists + 0.30 * (1.0 - cos_sim)
-        best_sid = int(self.sid_arr[idxs[int(np.argmin(score))]])
+        best_sid = int(self.sid_arr[idxs[int(np.argmin(dists))]])
         return self.swings[best_sid]["action"]
 
 
@@ -238,7 +225,7 @@ def generate_trace_dataset(out, *, workers=8, num_targets=None, passes=None, see
     test_goals_count = trace_cfg["test_targets"] if test_goals_count is None else test_goals_count
 
     rng = np.random.default_rng(seed)
-    # Sample 4D targets inside the 30-deg cone (train region only so val/test stay disjoint).
+    # Sample 3D targets inside the 30-deg cone (train region only so val/test stay disjoint).
     targets = build_cone_goals(num_targets, "train", ds_cfg, rng)
     val_goals = build_cone_goals(val_goals_count, "val", ds_cfg, np.random.default_rng(seed + 101))
     test_goals = build_cone_goals(test_goals_count, "test", ds_cfg, np.random.default_rng(seed + 202))
@@ -263,15 +250,14 @@ def generate_trace_dataset(out, *, workers=8, num_targets=None, passes=None, see
             cone = workspace_cone_mask(tip, env_cfg) & (np.linalg.norm(vel, axis=1) >= ds_cfg["min_tip_speed"])
             if cone.any():
                 mid = np.flatnonzero(cone)[len(np.flatnonzero(cone)) // 2]
-                d2, _, _ = project_arrival(vel[mid], tip[mid], env_cfg["base_pos"])
-                goal_seed = np.r_[tip[mid], d2].astype(np.float32)
+                goal_seed = tip[mid].astype(np.float32)
                 if g_ref is None:
                     g_ref = goal_seed
                 archive.add(_pack_trace(w_adj, res, goal_seed))
     if g_ref is None:
         raise RuntimeError("Reference swing failed to hit cone")
     # Order targets nearest to g_ref first (Algorithm 1 Line 3).
-    order = np.argsort(np.linalg.norm(targets[:, :3] - g_ref[:3], axis=1))
+    order = np.argsort(np.linalg.norm(targets - g_ref, axis=1))
     targets = targets[order]
     solved = np.zeros(len(targets), dtype=bool)
     solved_actions = [None] * len(targets)
@@ -381,21 +367,20 @@ def _write_hindsight_h5(out, swings, ds_cfg, env_cfg, trace_cfg, tr_cfg,
     try:
         with h5py.File(tmp, "w") as f:
             f.attrs.update(
-                schema="trace_4d_v1",
+                schema="trace_3d_v1",
                 control_dt=period,
                 voxel=cell_width,
                 active_joints=tr_cfg.get("active_joints", 5),
                 action_dim=config("action").get("waypoints", 4) * tr_cfg.get("active_joints", 5) + 1,
-                goal_dim=5,
+                goal_dim=3,
                 trace_targets=num_targets,
                 trace_solved=num_solved,
                 trace_coverage=float(num_solved / max(num_targets, 1)),
             )
             for split in ("train", "val"):
-                rows = []  # (tid, frame, goal_4d, speed)
+                rows = []  # (tid, frame, goal, speed)
                 kept_swings = []
                 cell_counts = Counter()
-                angle_cell_counts = Counter()
                 for sw in split_swings[split]:
                     tip = sw["tip"]
                     vel = sw["vel"]
@@ -414,17 +399,12 @@ def _write_hindsight_h5(out, swings, ds_cfg, env_cfg, trace_cfg, tr_cfg,
                     tid = len(kept_swings)
                     kept_swings.append(sw)
                     for fr in frames:
-                        d2, _, proj_spd = project_arrival(vel[fr], tip[fr], env_cfg["base_pos"])
-                        if proj_spd < ds_cfg["min_tip_speed"]:
-                            continue
+                        proj_spd = float(np.linalg.norm(vel[fr]))
                         key = tuple(cells(tip[fr:fr + 1], cell_width)[0].tolist())
-                        angle_bin = int(np.floor((np.arctan2(d2[1], d2[0]) + np.pi) / (np.pi / 4.0))) % 8
-                        if cell_counts[key] >= 8 or angle_cell_counts[(key, angle_bin)] >= 2:
+                        if cell_counts[key] >= 8:
                             continue
                         cell_counts[key] += 1
-                        angle_cell_counts[(key, angle_bin)] += 1
-                        g4 = np.r_[tip[fr], d2].astype(np.float32)
-                        rows.append((tid, int(fr), g4, float(proj_spd)))
+                        rows.append((tid, int(fr), tip[fr].astype(np.float32), proj_spd))
                         added_this_swing += 1
                         if added_this_swing >= max_per_swing:
                             break
@@ -454,7 +434,7 @@ def _write_hindsight_h5(out, swings, ds_cfg, env_cfg, trace_cfg, tr_cfg,
                 trj.create_dataset("offsets", data=np.cumsum([0] + [len(r) for r in ropes]))
                 curvs = np.asarray([sw["curvature_m_inv"] for sw in kept_swings])
                 spds = np.asarray([sw["peak_speed_m_s"] for sw in kept_swings])
-                print(f"TRACE {split}: {len(kept_swings)} swings, {len(rows)} 4D labels, "
+                print(f"TRACE {split}: {len(kept_swings)} swings, {len(rows)} 3D labels, "
                       f"curv median={np.median(curvs):.2f} m^-1, peak_spd median={np.median(spds):.2f} m/s",
                       flush=True)
         tmp.replace(out)

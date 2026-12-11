@@ -8,9 +8,8 @@ initial_cfm:
   learning_rate: 0.001
   width: 512
   blocks: 6
-  goal_dim: 5          # 3D position + 2D arrival direction (cos theta, sin theta)
+  goal_dim: 3          # 3D goal position
   goal_bands: 0        # Direct conditioning (matches Paper IV-B2, 11.32 M params)
-  goal_scale_m: 0.60
   solver: euler
   time_logit_mean: null
   condition_dropout: 0.0
@@ -23,9 +22,7 @@ initial_cfm:
   seeds: [17, 31, 75]
   planning:
     # Paper Eq. (4): J = L_target + L_spd + L_lim + L_curv
-    # L_target: pos_err / threshold + direction_weight * (angle_err_deg / angle_threshold_deg)
-    direction_weight: 1.0
-    angle_threshold_deg: 10.0
+    # L_target: pos_err / threshold
     # L_spd: penalizes insufficient tip speed (Paper IV-B1)
     speed_weight: 0.50
     min_tip_speed_m_s: 1.0
@@ -34,14 +31,8 @@ initial_cfm:
     joint_margin_fraction: 0.025
     velocity_margin_fraction: 0.05
     # L_curv: favors extended, smooth rope motion without penalizing valid whip waves.
-    # Three regimes: no obstacle, obstacle avoidance (no contact), allowed wrap/contact.
-    curvature_weight: 0.25
-    obstacle_curvature_weight: 0.80
-    wrap_curvature_weight: 0.15
+    curvature_weight: 0.50
     curvature_reference_m_inv: 6.0
-    # Hard cap on blended curvature for contact-free scenes during action search.
-    # Measured named-scene actions span 4.0-8.7 m^-1; 9.5 keeps wraps, drops tangles.
-    max_search_curvature_m_inv: 9.5
 
 # TRACE Algorithm 1 data generation (Paper IV-B1)
 trace:
@@ -58,28 +49,3 @@ trace:
   hindsight_stride: 1
   hindsight_max_per_swing: 60
 
-# Obstacle-conditioned Part 1 (DeepSets over K=4 inflated AABB slots, 11-D each).
-# Data: python -m datasets.build_obstacle_dataset --stage all
-obstacle_cfm:
-  dataset: data/mujoco4/initial/obstacles_dense.h5
-  out: runs/mujoco4/obstacle_cfm
-  epochs: 80
-  batch_size: 256
-  learning_rate: 0.001
-  width: 512
-  blocks: 6
-  ema_decay: 0.99
-  threads: 8
-  seeds: [17, 31, 75]
-  obstacle_mode: set
-  obstacle_slots: 4
-  obstacle_embed_dim: 64
-  obstacle_dim: 11
-  # Fraction of training rows whose whole obstacle set is zeroed, so the model
-  # keeps working when perception reports no obstacles (goal-only fallback).
-  obstacle_dropout: 0.15
-  # Condition on the camera-perceived slots (the deployment input) rather than
-  # the oracle boxes; both encodings agree to 1.6 mm on the stored scenes.
-  obstacle_field: obstacle_rgbd
-  euler_steps: 50
-  max_proposals: 64
