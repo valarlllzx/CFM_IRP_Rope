@@ -53,7 +53,7 @@ def load_cfm(path):
     checkpoint = torch.load(path, map_location="cpu", weights_only=False)
     stored = checkpoint.get("flow", {})
     options = {key: stored[key] for key in _FLOW_KEYS if key in stored}
-    model = InitialCFM(checkpoint["width"], checkpoint.get("action_dim", 12), **options)
+    model = InitialCFM(checkpoint["width"], checkpoint["action_dim"], **options)
     model.load_state_dict(checkpoint["weights"])
     return model.eval(), Normalizer(checkpoint["normalizer"])
 
@@ -70,19 +70,19 @@ def rope_angles(rope):
 
 def main():
     cli = argparse.ArgumentParser()
-    cli.add_argument("--model", type=Path, default=ROOT / "runs/global_cfm_dense/checkpoint.pt")
+    cli.add_argument("--model", type=Path, default=ROOT / "runs/mujoco4/global_cfm/checkpoint.pt")
     cli.add_argument("--goals", type=Path, nargs="*", help="3D goals; default uses a spread")
     cli.add_argument("--proposals", type=int, default=8, help="candidates per goal, first N rendered")
     cli.add_argument("--steps", type=int, default=16)
     cli.add_argument("--seed", type=int, default=17)
-    cli.add_argument("--out", type=Path, default=ROOT / "runs/mujoco4/validation/cfm_swings.gif")
+    cli.add_argument("--out", type=Path, default=ROOT / "runs/mujoco4/cfm_swings.gif")
     cli.add_argument("--width", type=int, default=640)
     cli.add_argument("--height", type=int, default=480)
     args = cli.parse_args()
 
     torch.set_num_threads(4)
     model, normalizer = load_cfm(args.model)
-    env = RopeEnv(active_joints=5, settings_overrides={"settle_limit": 8}, visual=True)
+    env = RopeEnv(settings_overrides={"settle_limit": 8}, visual=True)
     goals = ([np.array(g) for g in args.goals] if args.goals else [
         np.array([-0.25, -0.52, 0.52]),
         np.array([0.10, 0.30, 0.70]),

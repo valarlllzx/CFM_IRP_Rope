@@ -34,7 +34,7 @@ def test_curvature_scores_spatial_bending_and_transient_folds():
         angle = np.linspace(0, np.pi / 2, nodes)
         arc = 0.2 * np.stack((np.cos(angle), np.sin(angle), np.zeros_like(angle)), axis=1)
         assert rope_curvature(arc[None]) == pytest.approx(5, rel=0.002)
-    space = ActionSpace(5)
+    space = ActionSpace()
     env = SimpleNamespace(space=space)
     settings = config("train")["initial_cfm"]["planning"]
     curved = dict(result, rope_trajectory=np.repeat(folded[-1:], 2, axis=0),
@@ -45,7 +45,7 @@ def test_curvature_scores_spatial_bending_and_transient_folds():
 
 
 def test_speed_cost_penalizes_slow_pendulum_and_favors_dynamic_whip():
-    space = ActionSpace(5)
+    space = ActionSpace()
     env = SimpleNamespace(space=space)
     planner = TrajectoryPlanner(env, config("train")["initial_cfm"]["planning"])
     slow = dict(rollout(0.0, speed=0.4), joint_trajectory=np.tile(space.home, (2, 1)))
@@ -57,7 +57,7 @@ def test_speed_cost_penalizes_slow_pendulum_and_favors_dynamic_whip():
 
 
 def test_cost_has_four_named_terms():
-    space = ActionSpace(5)
+    space = ActionSpace()
     env = SimpleNamespace(space=space)
     planner = TrajectoryPlanner(env, config("train")["initial_cfm"]["planning"])
     pos = np.array([0.0, 2.0, 1.7])
@@ -80,7 +80,7 @@ def test_cost_has_four_named_terms():
 
 
 def test_only_the_lowest_cost_candidate_reaches_execution_environment():
-    space = ActionSpace(5)
+    space = ActionSpace()
     rng = np.random.default_rng(92)
     actions = [space.sample(rng) for _ in range(3)]
     calls, resets, executed = [], [], []

@@ -3,9 +3,7 @@
 import argparse
 from pathlib import Path
 
-import h5py
 import numpy as np
-from scipy.spatial import cKDTree
 
 from envs.config import DATA_DIR, config
 from envs.trajectory import sample_workspace_goals
@@ -27,39 +25,6 @@ def region_mask(points, split, settings):
     if split == "val":
         return (code >= 65) & (code < 80) & interior
     return (code >= 80) & interior
-
-
-class RolloutIndex:
-    def __init__(self, group, settings, period):
-        self.tip = group["tip_trajectory"][:]
-        self.tip64 = group["tip64"][:]
-        self.actions = group["action"][:]
-        self.frames = group["frames"][:]
-        valid = np.arange(self.tip.shape[1])[None] < self.frames[:, None]
-        velocity = np.linalg.norm(np.diff(self.tip, axis=1, prepend=self.tip[:, :1]), axis=2) / period
-        travel = np.linalg.norm(self.tip - self.tip[:, :1], axis=2)
-        self.dynamic = valid & (velocity >= settings["min_tip_speed"]) & (
-            travel >= settings["min_tip_displacement"])
-        self.ids = np.nonzero(valid)[0]
-        self.points = self.tip[valid]
-        self.tree = cKDTree(self.points)
-
-    def neighbors(self, goal, radius):
-        pos = np.asarray(goal, dtype=float)[:3]
-        points = np.asarray(self.tree.query_ball_point(pos, radius), dtype=np.int64)
-        if not len(points):
-            return np.empty(0, dtype=np.int64)
-        distance = np.sum((self.points[points] - pos) ** 2, axis=1)
-        ordered = self.ids[points[np.argsort(distance, kind="stable")]]
-        _, first = np.unique(ordered, return_index=True)
-        return ordered[np.sort(first)]
-
-    def workspace(self, settings):
-        ids, frames = np.nonzero(self.dynamic)
-        spatial = cells(self.tip[ids, frames], settings["voxel"])
-        unique = np.unique(np.column_stack((spatial, ids)), axis=0)
-        voxel, support = np.unique(unique[:, :3], axis=0, return_counts=True)
-        return voxel, support
 
 
 def build_cone_goals(count, split, settings, rng):

@@ -33,17 +33,14 @@ def _cubic_peaks(spline):
 class ActionSpace:
     """21-D swing parameterization: 4 evenly timed waypoints for 5 joints + duration."""
 
-    def __init__(self, active_joints=5):
-        if active_joints not in (3, 5):
-            raise ValueError("expected 3 or 5 active joints")
+    def __init__(self):
         settings = config("action")
-        self.active_joints = active_joints
+        self.active_joints = 5
         self.waypoints = int(settings.get("waypoints", 4))
-        self.action_dim = self.waypoints * active_joints + 1
-        self.home = np.array(config("env")["home"][:active_joints], dtype=float)
+        self.action_dim = self.waypoints * self.active_joints + 1
+        self.home = np.array(config("env")["home"][:self.active_joints], dtype=float)
         for field in ("lower", "upper", "velocity", "acceleration"):
-            wrist = settings[f"wrist_{field}"] if active_joints == 5 else []
-            setattr(self, field, np.array(settings[field] + wrist, dtype=float))
+            setattr(self, field, np.array(settings[field] + settings[f"wrist_{field}"], dtype=float))
         self.duration = np.array(settings["duration"], dtype=float)
         self.minimum = np.r_[np.tile(self.lower, self.waypoints), [self.duration[0]]]
         self.maximum = np.r_[np.tile(self.upper, self.waypoints), [self.duration[1]]]
@@ -85,7 +82,7 @@ class ActionSpace:
     def sample(self, rng):
         """Sample reference cast variations and broader exploratory swings."""
         while True:
-            if self.active_joints == 5 and len(self.whip_seeds) and rng.random() < 0.75:
+            if len(self.whip_seeds) and rng.random() < 0.75:
                 seed = self.whip_seeds[rng.integers(len(self.whip_seeds))]
                 points = seed[:-1].reshape(self.waypoints, self.active_joints).copy()
                 # Shift the swing plane and perturb joints while preserving the phase order.
@@ -119,18 +116,17 @@ class ActionSpace:
             [sl_wind, 0.55 * sl_wind + 0.45 * sl_strike, sl_strike, 0.85 * sl_strike + 0.15 * sl_wind],
             [el_wind, 0.55 * el_wind + 0.45 * el_strike, el_strike, 0.80 * el_strike + 0.20 * el_wind],
         ]
-        if self.active_joints == 5:
-            w1_wind = rng.uniform(-3.15, -2.40)
-            w1_strike = rng.uniform(-2.10, -0.35)
-            columns.append([
-                w1_wind, 0.55 * w1_wind + 0.45 * w1_strike, w1_strike, 0.80 * w1_strike + 0.20 * w1_wind,
-            ])
-            w2_wind = rng.uniform(0.60, 2.50)
-            w2_sweep = rng.uniform(-0.90, 0.90)
-            columns.append(np.clip(
-                [w2_wind, w2_wind + 0.45 * w2_sweep, w2_wind + w2_sweep, w2_wind + 0.85 * w2_sweep],
-                self.lower[4], self.upper[4],
-            ))
+        w1_wind = rng.uniform(-3.15, -2.40)
+        w1_strike = rng.uniform(-2.10, -0.35)
+        columns.append([
+            w1_wind, 0.55 * w1_wind + 0.45 * w1_strike, w1_strike, 0.80 * w1_strike + 0.20 * w1_wind,
+        ])
+        w2_wind = rng.uniform(0.60, 2.50)
+        w2_sweep = rng.uniform(-0.90, 0.90)
+        columns.append(np.clip(
+            [w2_wind, w2_wind + 0.45 * w2_sweep, w2_wind + w2_sweep, w2_wind + 0.85 * w2_sweep],
+            self.lower[4], self.upper[4],
+        ))
         return np.column_stack(columns)
 
 
@@ -207,26 +203,6 @@ def tip_speed(trajectory, frame, period):
     tip = np.asarray(trajectory)
     previous = max(frame - 1, 0)
     return float(np.linalg.norm(tip[frame] - tip[previous]) / period)
-
-
-def lift_action(action, active_joints, home):
-    """Widen a 3-joint action to ``active_joints`` by inserting wrist waypoints.
-
-    The raw rollout library is 12-D (3 joints). The 5-joint Part 1 line needs
-    18-D actions, so wrist waypoints are inserted at the home posture. The
-    caller can perturb them afterwards; keeping them at home is a valid,
-    in-bounds starting point.
-    """
-    action = np.asarray(action, dtype=float)
-    if active_joints == 3:
-        return action
-    if active_joints != 5:
-        raise ValueError("expected 3 or 5 active joints")
-    if action.shape[-1] != 12:
-        raise ValueError(f"cannot lift a {action.shape[-1]}-D action to 5 joints")
-    points = action[:-3].reshape(3, 3)
-    wrist = np.tile(np.asarray(home, dtype=float)[3:5], (3, 1))
-    return np.r_[np.column_stack((points, wrist)).ravel(), action[-3:]]
 
 
 def measure(result, goal, threshold=0.05):

@@ -13,7 +13,6 @@ from scripts.trajectory_planner import rope_curvature
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--count", type=int, default=20)
-    parser.add_argument("--active-joints", type=int, choices=(3, 5), default=5)
     parser.add_argument("--all-physics", action="store_true")
     parser.add_argument("--out", type=Path)
     args = parser.parse_args()
@@ -22,7 +21,7 @@ def main():
         "A": settings["test_physics"]["A"]}
     report = {}
     for name, values in physics.items():
-        env = RopeEnv(RopeScales(*values), active_joints=args.active_joints)
+        env = RopeEnv(RopeScales(*values))
         rng = np.random.default_rng(312)
         first = env.space.sample(rng)
         reference = env.execute(first)
@@ -42,8 +41,7 @@ def main():
             if trial["valid"]:
                 tracking.append(trial["tracking_error"])
                 ranges.append(np.ptp(trial["tip_trajectory"], axis=0))
-                wrist.append(np.max(np.abs(trial["joint_trajectory"][:, args.active_joints:]
-                                          - env.robot.home[args.active_joints:])))
+                wrist.append(np.max(np.abs(trial["joint_trajectory"][:, 5:] - env.robot.home[5:])))
                 collisions.append(trial["collision"])
                 lengths = np.linalg.norm(np.diff(trial["rope_trajectory"], axis=1), axis=2)
                 strain.append(np.max(np.abs(lengths / rest_length - 1)))

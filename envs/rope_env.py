@@ -108,12 +108,11 @@ def build_model(settings, scales, visual=False, active_joints=5):
 
 
 class RopeEnv:
-    def __init__(self, scales=RopeScales(), visual=False, *, settings_overrides=None, active_joints=None):
+    def __init__(self, scales=RopeScales(), visual=False, *, settings_overrides=None):
         self.settings = config("env") | (settings_overrides or {})
-        if active_joints is None:
-            active_joints = config("train").get("active_joints", 5)
+        active_joints = 5
         self.scales = scales
-        self.space = ActionSpace(active_joints)
+        self.space = ActionSpace()
         self.model = build_model(self.settings, scales, visual, active_joints)
         self.data = mj.MjData(self.model)
         self.robot = RobotController(self.model, self.settings["home"], active_joints)

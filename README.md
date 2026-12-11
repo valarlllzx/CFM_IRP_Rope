@@ -19,7 +19,7 @@ python -m pytest -q
 
 MuJoCo 4 默认使用 `data/mujoco4/` 和 `runs/mujoco4/`。以下流程从新物理下的轨迹开始采集和训练。
 
-`python -m scripts.demo --part manual` 可回放带回抽的参考动作。TRACE 使用 `configs/action.yaml` 中的参考动作和随机扰动来探索甩绳轨迹。旧评估结果和 checkpoint 对应采集时的物理与控制参数，更新后需重新评估。
+`python -m scripts.demo --part manual` 可回放带回抽的参考动作。TRACE 使用 `configs/action.yaml` 中的参考动作和随机扰动来探索甩绳轨迹。
 
 ### 绳索物理验证
 
@@ -30,20 +30,13 @@ python -m scripts.rope_bench
 
 铰接绳在各球铰计入粘性阻尼和干摩擦，夹持区后的第一个可动铰额外模拟固定端的转动耗散。独立台架覆盖水平夹持下垂、弯绳自由下落、瞬时回抽、轴向推压、自由振荡、落地堆叠、绕圆柱和高速往复，结果写入 `runs/mujoco4/rope_validation/current/bench/`。台架记录的负接触距离表示穿透。球铰的等效刚度和耗散需要用同规格实绳标定。
 
-历史轨迹标签和 CFM checkpoint 对应采集时的物理参数，在当前模型下使用时需重新评估。
+仓库只保留一条 21 维动作链路：4 个等间隔关键点 × 5 个主动关节 + 1 个时长。目标始终是三维点。
 
 ```bash
-# 采集原始轨迹并按空间区域划分目标
-for split in train val test; do
-    python -m datasets.collect_rollouts --split "$split" --per-physics 1200 --workers 6
-done
+# 采样留出目标，生成 TRACE 标签（21 维动作、3 维目标）
 python -m datasets.build_workspace --split val --goals 30
 python -m datasets.build_workspace --split test --goals 100
-
-# 挖标签：热启动 CEM 挖高余量标签并归档每次甩动，再回放重标
-python -m datasets.build_initial_dataset --goals 80 30 --physics A --workers 6 \
-    --archive-out data/mujoco4/initial/swings.h5
-python -m datasets.build_dense_labels --workers 6 --per-voxel 2
+python -m datasets.build_dense_labels --workers 6
 python -m scripts.train_initial --seed 17 --out runs/mujoco4/global_cfm_dense
 
 # 数据核验、评估与演示
@@ -79,9 +72,9 @@ J = L_target + L_spd + L_lim + L_curv
 规划回放在 `TrajectoryPlanner` 自己的 `RopeEnv` 里进行，执行环境只回放选中的一个动作。默认 `nominal` 用 1.0 m 标称绳规划，`matched` 让规划绳的物理参数与执行环境完全一致。`summary.json` 分别统计候选仿真次数与最终执行次数，逐目标记录所选动作的四项代价、规划曲率与执行误差。
 
 ## 数据与接口
-- 动作是 **3 个关节角关键点（行优先，`3 × active_joints`）+ 3 段时长**，3 关节为 12 维、5 关节为 18 维。`ActionSpace.plan()` 用 clamped 三次样条从 `home` 插值，并检查位置、速度、加速度（含区间内部极值）。
+- 动作固定为 **21 维**：4 个关节角关键点（行优先，`4 × 5`）+ 1 个总时长。`ActionSpace.plan()` 用 clamped 三次样条从 `home` 插值，并检查位置、速度、加速度（含区间内部极值）。
 - 单位 SI：m / s / rad / kg。默认物理步长 1 ms，控制周期 10 ms。成功判据为绳端到目标最小距离 ≤ 5 cm。
-- 原始轨迹变长，NaN 补齐，`frames`（int16）标记有效长度。
+- 目标固定为 3 维点坐标，不接受到达方向等附加维度。
 - 空间划分按区域哈希：train < 65，val 65–79，test ≥ 80。
 - 物理配置使用 `(mass, bend, damping)` 三元组，依次缩放绳质量、弯曲刚度和球铰阻尼。训练为 A/T1–T8，测试为 A–E。末端配重和短绳由 `tip_mass` / `length` 覆盖项控制。
 
@@ -90,10 +83,10 @@ J = L_target + L_spd + L_lim + L_curv
 ```text
 assets/      UR5e + rope MuJoCo 模型
 configs/     env / action / dataset / train
-data/mujoco4/  raw 轨迹、initial 标签
+data/mujoco4/  initial 标签、workspace 目标
 envs/        仿真、运动学、样条动作空间与共享度量
 models/      flow_matching、initial_cfm、policy
-datasets/    采集、空间划分、标签挖掘与 TRACE 重标
+datasets/    空间划分、TRACE 数据生成与数据加载
 scripts/     solve、训练、评估、基准、演示
 tests/       核心不变量与 Part 1 集成测试
 runs/mujoco4/  global_cfm_dense/
@@ -102,30 +95,14 @@ runs/mujoco4/  global_cfm_dense/
 ## 数据划分与防泄露
 
 - 训练物理：A、T1–T8；测试物理：A–E。
-- `scripts/evaluate.py::library_start` 只查 `data/mujoco4/raw/train.h5`。评估目标从 `data/mujoco4/raw/test.h5` 抽取，保存在 `data/mujoco4/workspace.npz`。
+- `scripts/evaluate.py::library_start` 只查 `data/mujoco4/initial/dense_trace.h5` 的 `trajectories/train/A`。评估目标由 `datasets.build_workspace --split test` 生成，保存在 `data/mujoco4/workspace.npz`。
 - 空间留出按区域哈希：train < 65，val 65–79，test ≥ 80。标签和目标使用各自的空间分区。
 
 ## 数据管线
 
-旧版只是对随机轨迹重标记，同一目标会混入擦边（2.5–3.0 cm）、贴界、高敏感度动作。新版 `datasets/build_initial_dataset.py` 改为 TRACE 风格：
+`datasets/build_dense_labels` 直接调用 `datasets/trace_generate.py`（Algorithm 1）：从参考甩动出发，按最近绳端轨迹热启动 CEM 扩展 3 维锥体内的目标，再按生成树顺序细化，最后对每条通过回放检查的甩动做事后重标。动作始终是 21 维、目标始终是 3 维点。每个物理子步检查绳与地面、机械臂和绳自身的接触；在控制帧上检查主动关节最小位置余量 ≥ 2.5%、弯曲程度 ≤ 16 m⁻¹、峰值速度 ≥ 1.0 m/s。
 
-1. **热启动**：用 `RolloutIndex.neighbors` 取目标附近的既有轨迹作为 CEM 初始种群（热启动候选本身也参与评分）。
-2. **轨迹代价**：`J = d_min + λ_accel·加速度 + λ_clearance·余量不足`，偏好平滑且有裕度的甩动。
-3. **高余量 + 多样性**：只保留 `d_min ≤ 15 mm`（远严于 5 cm 判据）且彼此动作间隔足够的标签，保留左甩/右甩两种模态。
-4. **回退**：若某目标挖不到高余量解，仍保留 5 cm 内的库动作，避免该目标无监督。
-
-### TRACE 过滤后的事后重标与 6×512 CFM
-
-`datasets.build_dense_labels` 默认走 `datasets.build_trace_dense`：从 `swings.h5` 的 A 组取**全部**唯一动作，先用样条检查关节位置余量，再以 5 关节、18 维动作完整回放。每个物理子步检查绳与地面、机械臂和绳自身的接触。在控制帧上检查主动关节最小位置余量 ≥ 2.5%、弯曲程度 ≤ 16 m⁻¹、峰值速度 ≥ 0.45 m/s。边界采用训练挖掘目标各轴 1% 至 99% 分位数，并把下界压到 z ≤ 0.03 m、上界压到 z ≤ 1.25 m。重标使用实际时间间隔，保留速度 ≥ 0.45 m/s、离开起点 ≥ 0.12 m 的帧，并沿用空间哈希分区。
-
-旧版只保留原挖掘目标 3 cm 内的动作（`source_hits`，约 3% 的候选），因此丢掉了大量与旧目标无关但本身干净的甩动；现在任何通过样条和回放检查的动作都会产生它途经每个体素的标签。回放候选数默认上限 25000（train）/ 5000（val），按覆盖新体素数量贪心选取，避免集中在旧目标附近。
-
-每个 2.5 cm 体素保留 2 个来自**不同轨迹**的动作（`--per-voxel`）。分配时先按该轨迹已占体素数分桶，再按曲率、加速度和关节余量排序，防止单条低曲率轨迹垄断所有它穿过的体素。验证候选与训练候选按动作去重。`dense_trace.h5` 的 `train/A`、`val/A` 保存 `goal, action, trajectory_id, frame, speed_m_s`。`trajectories/{split}/A` 保存源行、挖掘目标、质量指标、碰撞标记、`tip64` 和完整绳节点数组；`offsets` 定位每条轨迹的控制帧。筛选计数存于各分区的 `audit` 属性。旧 `dense.h5` 可用 `--legacy` 复现。
+`dense_trace.h5` 的 `train/A`、`val/A` 保存 `goal, action, trajectory_id, frame, speed_m_s`。`trajectories/{split}/A` 保存质量指标、碰撞标记、`tip64` 和完整绳节点数组；`offsets` 定位每条轨迹的控制帧。`scripts/audit_data` 会校验标签目标确实落在对应控制帧的绳端位置。
 
 目标只取三维点坐标（按训练集统计量标准化，`goal_bands = 0` 时不加 Fourier 特征）。目标与时间嵌入调制全部六个 adaLN-Zero 块。训练时间均匀采样自 `U[0, 1]`，条件丢弃率 0、EMA 衰减 0.99；推理使用 50 步 Euler、无 CFG、初始噪声温度 1.0（`configs/train.yaml:initial_cfm`）。
 
-## 历史结果（MuJoCo 3.4）
-
-- Part 1 默认加载 `runs/global_cfm_dense`，候选全部用 MuJoCo 规划回放筛选。该配置在 100 个测试目标、种子 17、每目标 32 个候选、标称 A 上的 SR@1 为 95%。
-- TRACE 数据（`dense_trace.h5`）配 6×512 CFM 后 Oracle@32 为 87（`runs/global_cfm_trace_v2`），低于 `runs/global_cfm_dense` 的 97，因此默认 checkpoint 未切换。
-- 早期版本用学习到的前向代理（ForwardProxy）排序候选，在 100 个目标上标称绳 SR@1 为 81%。该选择器已删除：它的精度取决于选择器训练集规模，而仿真回放筛选用同一套物理就能直接拿到 95%，不需要额外的训练数据和 checkpoint。

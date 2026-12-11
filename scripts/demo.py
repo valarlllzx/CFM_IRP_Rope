@@ -81,8 +81,7 @@ def main():
     data, training = config("dataset"), config("train")
     scales = data["train_physics"].get(args.physics)
     policy = load_policy(args.run / "checkpoint.pt") if args.part == "1" else None
-    joints = training["active_joints"]
-    env = RopeEnv(RopeScales(*scales) if scales else RopeScales(), active_joints=joints,
+    env = RopeEnv(RopeScales(*scales) if scales else RopeScales(),
                   settings_overrides=physics_overrides(args.physics))
     goal = args.goal
     actions, label = [MANUAL_ACTION], "manual"
@@ -103,7 +102,7 @@ def main():
     if goal is None:
         result = env.execute(MANUAL_ACTION)
         goal = result["tip_trajectory"][round(0.60 * len(result["times"]))]
-    replay(RopeEnv(RopeScales(*scales) if scales else RopeScales(), visual=True, active_joints=joints,
+    replay(RopeEnv(RopeScales(*scales) if scales else RopeScales(), visual=True,
                    settings_overrides=physics_overrides(args.physics)),
            np.asarray(goal), actions, args.out, label)
 

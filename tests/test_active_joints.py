@@ -6,7 +6,7 @@ from models.initial_cfm import InitialCFM
 
 
 def test_five_joint_swing_uses_five_active_joints_and_holds_j6():
-    env = RopeEnv(active_joints=5)
+    env = RopeEnv()
     action = env.space.sample(np.random.default_rng(42))
     result = env.execute(action)
     assert action.shape == (21,)
@@ -18,9 +18,8 @@ def test_five_joint_swing_uses_five_active_joints_and_holds_j6():
 
 
 def test_initial_cfm_supports_action_and_goal_widths():
-    for dimension in (13, 21):
-        model = InitialCFM(width=32, action_dim=dimension, goal_dim=3)
-        batch = {"goal": torch.zeros((2, 3)), "action": torch.zeros((2, dimension))}
-        rng = torch.Generator().manual_seed(72)
-        assert model.sample(batch, rng, 4).shape == (2, dimension)
-        assert torch.isfinite(model.loss(batch, rng))
+    model = InitialCFM(width=32, action_dim=21, goal_dim=3)
+    batch = {"goal": torch.zeros((2, 3)), "action": torch.zeros((2, 21))}
+    rng = torch.Generator().manual_seed(72)
+    assert model.sample(batch, rng, 4).shape == (2, 21)
+    assert torch.isfinite(model.loss(batch, rng))

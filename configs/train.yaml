@@ -1,6 +1,4 @@
-# Active joint count for Part 1: 5 active joints (excluding wrist_3 along the stick)
-# 4 evenly timed waypoints x 5 joints + 1 duration = 21-D action (Paper V-A).
-active_joints: 5
+# Part 1 action: 4 evenly timed waypoints x 5 active joints + 1 duration = 21-D (Paper V-A).
 
 initial_cfm:
   batch_size: 512

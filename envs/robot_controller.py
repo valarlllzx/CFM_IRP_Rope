@@ -6,7 +6,7 @@ JOINTS = ("shoulder_pan_joint", "shoulder_lift_joint", "elbow_joint",
 
 
 class RobotController:
-    def __init__(self, model, home, active_joints=3):
+    def __init__(self, model, home, active_joints=5):
         self.home = np.array(home)
         self.active_joints = active_joints
         self.qpos = np.array([model.joint(name).qposadr.item() for name in JOINTS])

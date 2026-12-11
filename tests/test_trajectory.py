@@ -12,7 +12,7 @@ from envs.trajectory import (
 
 
 def test_clamped_spline_duration_adjustment_and_limits():
-    space = ActionSpace(5)
+    space = ActionSpace()
     action = space.sample(np.random.default_rng(20))
     assert action.shape == (21,)
     plan = space.plan(action)
@@ -28,13 +28,6 @@ def test_clamped_spline_duration_adjustment_and_limits():
         space.plan(np.full(21, np.nan))
 
 
-def test_three_joint_sampling_produces_a_feasible_action():
-    space = ActionSpace(3)
-    action = space.sample(np.random.default_rng(20))
-    assert action.shape == (13,)
-    assert space.plan(action)(0).shape == (3,)
-
-
 def test_trajectory_resampling_and_error():
     trajectory = np.array([[0, 0, 0], [1, 0, 0], [2, 0, 0]])
     output = resample(np.array([0, 1, 2]), trajectory)
@@ -45,7 +38,7 @@ def test_trajectory_resampling_and_error():
 
 
 def test_serialized_duration_bound_is_executable():
-    space = ActionSpace(5)
+    space = ActionSpace()
     stored = np.r_[np.tile(space.home, 4), space.duration[1]].astype(np.float32)
     spline = space.plan(stored)
     assert spline.x[-1] == pytest.approx(space.duration[1])

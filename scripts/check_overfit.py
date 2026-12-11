@@ -51,11 +51,7 @@ def main():
         optimizer.step()
     loss_after = model.loss(repeated, torch.Generator().manual_seed(866)).item()
     policy = Policy(model.eval(), normalizer, "initial")
-    # Infer the joint mode from the label width: 3*(active_joints + 1).
-    active_joints = actions.shape[1] // 3 - 1
-    if 3 * (active_joints + 1) != actions.shape[1]:
-        raise ValueError(f"label action width {actions.shape[1]} is not 3*(j+1)")
-    env = RopeEnv(active_joints=active_joints)
+    env = RopeEnv()
     errors = []
     for i in indices:
         goal = goals[i]

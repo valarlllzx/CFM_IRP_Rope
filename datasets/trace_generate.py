@@ -40,8 +40,7 @@ def _init_worker():
     global _ENV, _PLANNER, _DS_CFG, _TR_CFG
     _DS_CFG = config("dataset")
     _TR_CFG = config("train")
-    _ENV = RopeEnv(active_joints=_TR_CFG.get("active_joints", 5),
-                   settings_overrides={"settle_limit": 8.0})
+    _ENV = RopeEnv(settings_overrides={"settle_limit": 8.0})
     _PLANNER = TrajectoryPlanner(_ENV, _TR_CFG["initial_cfm"]["planning"])
 
 
@@ -370,8 +369,8 @@ def _write_hindsight_h5(out, swings, ds_cfg, env_cfg, trace_cfg, tr_cfg,
                 schema="trace_3d_v1",
                 control_dt=period,
                 voxel=cell_width,
-                active_joints=tr_cfg.get("active_joints", 5),
-                action_dim=config("action").get("waypoints", 4) * tr_cfg.get("active_joints", 5) + 1,
+                active_joints=5,
+                action_dim=config("action")["waypoints"] * 5 + 1,
                 goal_dim=3,
                 trace_targets=num_targets,
                 trace_solved=num_solved,

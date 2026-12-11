@@ -5,17 +5,12 @@ threshold: 0.05
 split_margin: 0.01
 voxel: 0.05
 region: 0.15
-min_support: 3
 min_tip_displacement: 0.25
 min_tip_speed: 1.0
 trace:
   min_joint_margin: 0.025
   max_curvature_m_inv: 16.0
   cell_size_m: 0.03
-  workspace_quantiles: [0.01, 0.99]
-relabels: 5
-max_initial_labels: 8
-improvement: 0.015
 # Multipliers for rope mass, bending stiffness, and hinge damping.
 train_physics:
   A: [1.0, 1.0, 1.0]

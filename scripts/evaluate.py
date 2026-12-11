@@ -10,8 +10,8 @@ from time import perf_counter
 import h5py
 import numpy as np
 import torch
+from scipy.spatial import cKDTree
 
-from datasets.build_workspace import RolloutIndex
 from envs.config import DATA_DIR, RUNS_DIR, config
 from envs.rope_env import RopeEnv, RopeScales
 from models.policy import load_policy
@@ -22,17 +22,15 @@ _MODELS = {}
 _ENVS = {}
 _TRAIN = {}
 _DATA = {}
-_ACTIVE = 5
 PART1 = ("initial", "initial_simulation")
 _PLANNERS = {}
 
 
 def _start():
-    global _TRAIN, _DATA, _ACTIVE
+    global _TRAIN, _DATA
     torch.set_num_threads(1)
     _TRAIN = config("train")
     _DATA = config("dataset")
-    _ACTIVE = _TRAIN.get("active_joints", 5)
 
 
 def physics_overrides(name):
@@ -48,7 +46,7 @@ def physics_overrides(name):
 def _env(name):
     if name not in _ENVS:
         scales = _DATA["train_physics"].get(name, _DATA["test_physics"].get(name))
-        _ENVS[name] = RopeEnv(RopeScales(*scales) if scales else RopeScales(), active_joints=_ACTIVE,
+        _ENVS[name] = RopeEnv(RopeScales(*scales) if scales else RopeScales(),
                               settings_overrides=physics_overrides(name))
     return _ENVS[name]
 
@@ -63,14 +61,17 @@ _LIBRARY = {}
 
 
 def library_start(name, goal):
-    """Nearest training-library action, reading strictly from raw/train.h5."""
+    """Nearest training-swing action, reading only the TRACE train split."""
     if name not in _LIBRARY:
-        with h5py.File(DATA_DIR / "raw/train.h5") as file:
-            group = file[name] if name in file else file["A"]
-            _LIBRARY[name] = (RolloutIndex(group, _DATA, file.attrs["control_dt"]), group["action"][:])
-    index, actions = _LIBRARY[name]
-    neighbours = index.neighbors(goal, _DATA["voxel"])
-    return actions[neighbours[0]] if len(neighbours) else actions[0]
+        with h5py.File(DATA_DIR / "initial/dense_trace.h5") as file:
+            trace = file["trajectories/train/A"]
+            actions = trace["action"][:]
+            tips = trace["tip64"][:]
+        owners = np.repeat(np.arange(len(actions)), tips.shape[1])
+        _LIBRARY[name] = (cKDTree(tips.reshape(-1, 3)), owners, actions)
+    tree, owners, actions = _LIBRARY[name]
+    _, nearest = tree.query(np.asarray(goal, dtype=float)[:3])
+    return actions[owners[int(nearest)]]
 
 
 DEFAULT_CFM = RUNS_DIR / "global_cfm_dense"

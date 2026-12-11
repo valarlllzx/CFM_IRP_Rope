@@ -166,7 +166,7 @@ def main():
             print(f"{name}: no executed swings in {args.source}", flush=True)
             continue
         scales = data["train_physics"].get(name) or data["test_physics"].get(name)
-        env = RopeEnv(RopeScales(*scales) if scales else RopeScales(), active_joints=5,
+        env = RopeEnv(RopeScales(*scales) if scales else RopeScales(),
                       visual=True, settings_overrides=physics_overrides(name))
         frames_all = []
         for error, goal_id, row in chosen:

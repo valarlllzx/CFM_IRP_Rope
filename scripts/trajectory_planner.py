@@ -54,11 +54,10 @@ class TrajectoryPlanner:
 
     @classmethod
     def from_env(cls, execution_env, *, matched=False):
-        kwargs = {"active_joints": execution_env.space.active_joints}
         if matched:
-            env = RopeEnv(execution_env.scales, settings_overrides=execution_env.settings, **kwargs)
+            env = RopeEnv(execution_env.scales, settings_overrides=execution_env.settings)
         else:
-            env = RopeEnv(settings_overrides={"settle_limit": 8.0}, **kwargs)
+            env = RopeEnv(settings_overrides={"settle_limit": 8.0})
         return cls(env, config("train")["initial_cfm"]["planning"])
 
     def target_cost(self, score, threshold):

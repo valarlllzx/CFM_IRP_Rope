@@ -1,4 +1,4 @@
-"""Part 1 dense labels via Algorithm 1 TRACE (or legacy archive replay)."""
+"""Part 1 dense labels via Algorithm 1 TRACE (21-D actions, 3-D goals)."""
 
 import argparse
 from pathlib import Path
